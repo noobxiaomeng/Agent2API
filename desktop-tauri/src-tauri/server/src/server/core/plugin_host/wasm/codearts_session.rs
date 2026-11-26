@@ -9,6 +9,7 @@ use zeroize::Zeroizing;
 
 use super::context::Context;
 use crate::server::core::egress::managed::FrozenHttpClient;
+use crate::server::core::proxies::chain::SelectedPath;
 
 const ORIGIN: &str = "https://snap-access.cn-north-4.myhuaweicloud.com";
 const HEARTBEAT: &str = "/snap-manager/v1/chat-session/heartbeat";
@@ -116,7 +117,8 @@ struct Heartbeat {
     original_secret: Value,
     agent: String,
     id: String,
-    client: FrozenHttpClient,
+    /// 心跳保温客户端（可能带一条空闲连接）；推理 POST 不用它。
+    client: reqwest::Client,
     _slot: OwnedSemaphorePermit,
 }
 
@@ -144,8 +146,13 @@ impl Context {
         let call = self.conversation.as_ref().ok_or_else(invalid)?;
         let path = call.selected_path(&self.shared,&self.account)?;
         let deadline = self.call_deadline.min(Instant::now() + Duration::from_secs(30));
-        let client = tokio::time::timeout_at(deadline,FrozenHttpClient::from_path(path)).await
+        let client = tokio::time::timeout_at(deadline,FrozenHttpClient::from_path(path.clone())).await
             .map_err(|_| invalid())?.map_err(|_| invalid())?;
+        // 心跳客户端按账号保温（保留一条空闲连接）：首个请求仍是新连接，
+        // 之后同一账号只付 1 个 RTT，省掉 2 个 RTT 的 TCP+TLS 握手。
+        // 推理 POST 仍用上面的零池客户端 —— 那条路必须防重放。
+        let heat_client = heartbeat_client(&self.account, path, &client).await
+            .map_err(|_| invalid())?;
         let record = self.shared.callbacks.store_get("codearts".into(),self.account.clone()).await?;
         if record["provider"] != "codearts" || record["public"]["enabled"] == false || needs_relogin(&record) { return Err(invalid()); }
         let secret = &record["secret"];
@@ -175,7 +182,7 @@ impl Context {
         let heartbeat = Heartbeat { shared:Arc::downgrade(&self.shared), account:self.account.clone(), original_secret:secret.clone(),
             id:id.clone(),agent:crate::server::core::user_agent::override_value(
                 "codearts", record["public"]["userAgent"].as_str().unwrap_or(""),
-            ).to_string(),client:client.clone(),_slot:slot };
+            ).to_string(),client:heat_client,_slot:slot };
         let stop = CancellationToken::new();
         let ended = Arc::new(Notify::new());
         let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -240,7 +247,7 @@ impl Heartbeat {
         let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).map_err(|_| invalid())?;
         mac.update(to_sign.as_bytes());
         let auth = format!("SDK-HMAC-SHA256 Access={}, SignedHeaders={names}, Signature={:x}",access.as_str(),mac.finalize().into_bytes());
-        let client = self.client.client().map_err(|_| invalid())?;
+        let client = self.client.clone();
         let mut request = client.put(format!("{ORIGIN}{HEARTBEAT}?status={status}")).body("{}").header("authorization",auth);
         for (name,value) in headers { request = request.header(name,value); }
         if !self.agent.is_empty() { request = request.header("user-agent",&self.agent); }
@@ -260,3 +267,31 @@ impl Heartbeat {
     }
 }
 fn invalid() -> proto::WireError { proto::WireError::with_code("CodeArts 本次会话准备或心跳未完成，未使用其他账号或旧会话","codearts_session_unavailable") }
+
+/// 每个账号一条心跳保活连接。只缓存 `reqwest::Client`（内部持有连接池），
+/// 不缓存会话 id、不缓存账号凭据 —— 每次心跳仍然重新签名、重新读取账号。
+/// 直连路径才启用；代理路径退回零池客户端（本机桥租约不适合长期持有）。
+static HEARTBEAT_CLIENTS: OnceLock<Mutex<HashMap<String, reqwest::Client>>> = OnceLock::new();
+
+async fn heartbeat_client(
+    account: &str,
+    path: SelectedPath,
+    fallback: &FrozenHttpClient,
+) -> Result<reqwest::Client, String> {
+    if !path.is_direct() {
+        return fallback.client().map(|client| client.clone());
+    }
+    if let Ok(items) = HEARTBEAT_CLIENTS.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        if let Some(client) = items.get(account) {
+            return Ok(client.clone());
+        }
+    }
+    let client = crate::server::core::egress::managed::build_heartbeat_client(path).await?;
+    if let Ok(mut items) = HEARTBEAT_CLIENTS.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        if items.len() >= 256 {
+            items.clear();
+        }
+        items.insert(account.to_string(), client.clone());
+    }
+    Ok(client)
+}
