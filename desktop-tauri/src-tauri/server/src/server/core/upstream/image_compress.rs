@@ -61,7 +61,7 @@ use base64::Engine as _;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageDecoder as _, RgbImage};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::server::config::ImageCompressSettings;
 
@@ -124,6 +124,39 @@ pub fn compress_images_in_place(
         if let Some(part) = body.pointer_mut(&pointer) {
             set_image_uri(part, next);
         }
+    }
+    stats
+}
+
+/// CodeArts 超限请求的专用旧图片减载：9.9 MB 按十进制字节计算。
+/// 不处理最后一条用户消息起的当前回合；不改其他提供商，不添加公共插件能力。
+const CODEARTS_REQUEST_LIMIT: usize = 9_900_000;
+
+pub fn reduce_oversized_codearts_history(
+    body: &mut Value,
+    settings: &ImageCompressSettings,
+) -> ImageCompressStats {
+    let Ok(bytes) = serde_json::to_vec(body) else { return ImageCompressStats::default(); };
+    if bytes.len() <= CODEARTS_REQUEST_LIMIT {
+        return ImageCompressStats::default();
+    }
+    let current_turn = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|messages| messages.iter().rposition(|message| message.get("role").and_then(Value::as_str) == Some("user")))
+        .unwrap_or(0);
+    // 不把当前回合的大图和工具结果再复制一遍；仅克隆允许处理的历史段。
+    let mut historical = json!({"messages": body["messages"].as_array()
+        .map(|messages| messages[..current_turn].to_vec()).unwrap_or_default()});
+    let stats = compress_images_in_place(&mut historical, settings);
+    if !stats.changed() {
+        return stats;
+    }
+    if let (Some(source), Some(destination)) = (
+        historical.get("messages").and_then(Value::as_array),
+        body.get_mut("messages").and_then(Value::as_array_mut),
+    ) {
+        destination.splice(..current_turn, source.iter().cloned());
     }
     stats
 }
@@ -642,5 +675,34 @@ mod tests {
         let stats = compress_images_in_place(&mut body, &settings());
         assert_eq!(stats.compressed, 1);
         assert!(image_uri(&body).starts_with("data:image/jpeg;base64,"), "上限以内的图应照常压成 JPEG");
+    }
+
+    #[test]
+    fn oversized_codearts_keeps_current_user_image_and_compresses_only_history() {
+        let mut body = json!({"messages": [
+            {"role":"user", "content":[{"type":"image_url", "image_url":{"url":format!("data:image/png;base64,{}", DATA_URL_BASE64.encode(luma_png(600, 600, &noise(600 * 600))))}}]},
+            {"role":"assistant", "content":"旧回答"},
+            {"role":"assistant", "content":"x".repeat(CODEARTS_REQUEST_LIMIT)},
+            {"role":"user", "content":[{"type":"text", "text":"当前任务"}, {"type":"image_url", "image_url":{"url":format!("data:image/png;base64,{}", DATA_URL_BASE64.encode(luma_png(600, 600, &noise(600 * 600))))}}]}
+        ]});
+        let current = body.pointer("/messages/3/content/1/image_url/url").and_then(Value::as_str).unwrap().to_string();
+        let stats = reduce_oversized_codearts_history(&mut body, &settings());
+        assert_eq!(1, stats.compressed, "只应压缩当前回合之前的历史图片");
+        assert_eq!(current, body.pointer("/messages/3/content/1/image_url/url").and_then(Value::as_str).unwrap());
+        assert_eq!("旧回答", body["messages"][1]["content"]);
+        assert_eq!("当前任务", body["messages"][3]["content"][0]["text"]);
+    }
+
+    #[test]
+    fn ordinary_codearts_request_does_not_pay_for_history_image_reduction() {
+        let mut body = json!({"messages":[
+            {"role":"user", "content":"旧任务"},
+            {"role":"assistant", "content":"回答"},
+            {"role":"user", "content":"当前任务"}
+        ]});
+        let original = body.clone();
+        let stats = reduce_oversized_codearts_history(&mut body, &settings());
+        assert_eq!(ImageCompressStats::default(), stats);
+        assert_eq!(original, body);
     }
 }
