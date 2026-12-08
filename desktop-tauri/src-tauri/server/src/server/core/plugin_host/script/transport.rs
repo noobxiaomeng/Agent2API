@@ -236,6 +236,91 @@ pub async fn read(params: &Value) -> Result<Value, proto::WireError> {
     read_download(id, &download).await
 }
 
+fn io_read_failure_kind(error: &std::io::Error) -> &'static str {
+    match error.kind() {
+        std::io::ErrorKind::UnexpectedEof => "unexpected_eof",
+        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted => "connection_reset",
+        std::io::ErrorKind::BrokenPipe => "broken_pipe",
+        std::io::ErrorKind::TimedOut => "timeout",
+        _ => "read_error",
+    }
+}
+
+fn read_failure_kind(failure: &reqwest::Error) -> &'static str {
+    if failure.is_timeout() { return "timeout"; }
+    if failure.is_connect() { return "connect"; }
+    let mut source = std::error::Error::source(failure);
+    while let Some(cause) = source {
+        if let Some(error) = cause.downcast_ref::<std::io::Error>() {
+            let kind = io_read_failure_kind(error);
+            if kind != "read_error" { return kind; }
+        }
+        source = cause.source();
+    }
+    if failure.is_body() { "body_read" } else { "read_error" }
+}
+
+fn read_failure_code(failure: &reqwest::Error) -> String {
+    format!("stream_read:{}", serde_json::json!({"kind": read_failure_kind(failure)}))
+}
+
+pub(in crate::server::core::plugin_host) fn read_failure_kind_code(code: &str) -> &'static str {
+    code.strip_prefix("stream_read:")
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|value| match value.get("kind").and_then(Value::as_str) {
+            Some("timeout") => Some("timeout"),
+            Some("connect") => Some("connect"),
+            Some("connection_reset") => Some("connection_reset"),
+            Some("unexpected_eof") => Some("unexpected_eof"),
+            Some("broken_pipe") => Some("broken_pipe"),
+            Some("body_read") => Some("body_read"),
+            _ => None,
+        }).unwrap_or("read_error")
+}
+
+#[cfg(test)]
+mod read_failure_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_truncated_response_is_classified_without_external_network() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            use tokio::io::AsyncWriteExt;
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial").await.unwrap();
+            drop(socket);
+        });
+        let params = json!({
+            "id": "diagnostic-local-truncated", "method": "GET",
+            "url": format!("http://{address}/test"), "provider": "test"
+        });
+        let (head, handle) = open_body_with_policy(&params, None, false, HttpDeadline::default()).await.unwrap();
+        assert_eq!(head["status"], 200);
+        let first = handle.read().await.unwrap();
+        assert!(first["data"].as_str().is_some());
+        let error = handle.read().await.unwrap_err();
+        assert_eq!(read_failure_kind_code(error.code.as_deref().unwrap_or("")), "unexpected_eof");
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn transport_io_kind_is_not_hidden_behind_body_read() {
+        let error = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "closed");
+        assert_eq!(io_read_failure_kind(&error), "unexpected_eof");
+    }
+
+    #[test]
+    fn read_failure_kind_is_a_fixed_allowlist() {
+        let raw = serde_json::json!({"kind":"body_read","text":"Authorization: secret"});
+        let code = format!("stream_read:{raw}");
+        assert_eq!(read_failure_kind_code(&code), "body_read");
+        assert_eq!(read_failure_kind_code("stream_read:not-json"), "read_error");
+        assert_eq!(read_failure_kind_code("not-a-stream-error"), "read_error");
+    }
+}
+
 async fn read_download(id: &str, download: &Arc<Download>) -> Result<Value, proto::WireError> {
     let result = read_inner(download).await;
     let done = result.as_ref().is_ok_and(|value| value["done"] == true);
@@ -301,8 +386,8 @@ async fn read_inner(download: &Download) -> Result<Value, proto::WireError> {
                 crate::server::core::usage_query::network::classify(&failure, true)) {
                 trace.failed(kind, &egress::describe_error_detail(&failure));
             }
-            Err(if download.sensitive { error("受控账号服务器响应中断") }
-                else { error(egress::describe_error_detail(&failure)) })
+            Err(if download.sensitive { proto::WireError::with_code("受控账号服务器响应中断", read_failure_code(&failure)) }
+                else { proto::WireError::with_code(egress::describe_error_detail(&failure), read_failure_code(&failure)) })
         }
         Err(_) => {
             if let Some(trace) = &download.usage_trace {

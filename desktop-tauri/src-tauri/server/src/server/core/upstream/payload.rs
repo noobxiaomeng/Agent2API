@@ -439,6 +439,24 @@ pub(super) async fn send_body<'a>(
     // 未注入时读取原有客户端参数；绑定成功时以覆盖后的等级为准。
     let upstream_reasoning = injected.or_else(|| outbound_reasoning_of(provider_id, &body));
     ctx.telemetry.note_upstream_reasoning(upstream_reasoning.clone());
+    let mut body = body;
+    if provider_id == "codearts" && ctx.image_compress.enabled {
+        let stats = crate::server::core::blocking::in_place(|| {
+            crate::server::core::upstream::image_compress::reduce_oversized_codearts_history(
+                body.to_mut(),
+                &ctx.image_compress,
+            )
+        });
+        if stats.changed() {
+            logging::verbose(
+                "[CodeArts]",
+                &format!(
+                    "超 9.9 MB 的历史图片减载：{} 张，图片字段 {} → {} 字节；当前用户回合不处理",
+                    stats.compressed, stats.bytes_before, stats.bytes_after,
+                ),
+            );
+        }
+    }
     Ok(SendBody { body, wire_model: wire.model, wire_reasoning: upstream_reasoning })
 }
 

@@ -255,6 +255,10 @@ pub(super) fn hard_stop(status: u16, code: &str, codes: &[String]) -> bool {
                     | "plugin_busy"
                     | "gateway_busy"
                     | "account_busy"
+                    | "plugin_request_too_large"
+                    | "codearts_invalid_input"
+                    | "invalid_request_error"
+                    | "invalid_request"
                     | "plugin_response_started"
                     | "plugin_resource_limit"
                     | "plugin_protocol_error"
@@ -288,10 +292,64 @@ pub(super) fn hard_stop(status: u16, code: &str, codes: &[String]) -> bool {
 mod tests {
     use super::*;
     use crate::server::config::error_policy::{
-        CooldownScope, DeclaredErrorPolicy, ErrorPolicySnapshot, PluginErrorClassification,
+        CooldownScope, DeclaredErrorPolicy, ErrorPolicySnapshot, ErrorRule, PluginErrorClassification,
     };
     use crate::server::core::upstream::error_policy::decide_with_declared;
     use serde_json::json;
+
+    #[test]
+    fn explicit_invalid_request_beats_status_only_balance_exception() {
+        let mut snapshot = ErrorPolicySnapshot::default();
+        let balance: ErrorRule = serde_json::from_value(json!({
+            "id": "plugin:codearts:balance", "name": "余额", "kind": "balance",
+            "statuses": [400], "provider": "codearts", "enabled": true,
+            "action": "switch_account", "cooldown": "deprioritize",
+            "fallbackSeconds": 1800, "fallbackCapSeconds": 1800, "scope": "account"
+        })).unwrap();
+        snapshot.settings.overrides.push(balance);
+        let class = UpstreamErrorClass::Fatal {
+            status: 400,
+            message: "CodeArts 请求约 10.5 MiB，超过上游 10 MiB 上限；请压缩上下文或新建会话后重试".into(),
+            upstream_code: None,
+        };
+        let body = json!({"type": "invalid_request_error", "message": "request exceeds 10 MiB"});
+        let decision = decide_with_declared(&snapshot, &DeclaredErrorPolicy::default(), "codearts", "deepseek-v4.1-flash-1017", &class, 400, &body, false, false);
+        assert_eq!(decision.kind, ErrorKind::BadRequest);
+        assert!(!decision.switches());
+        assert!(!decision.cooldown());
+        assert!(!decision.deprioritizes());
+    }
+
+    #[test]
+    fn explicit_balance_message_still_switches_account() {
+        let mut snapshot = ErrorPolicySnapshot::default();
+        let balance: ErrorRule = serde_json::from_value(json!({
+            "id": "plugin:codearts:balance", "name": "余额", "kind": "balance",
+            "statuses": [400], "provider": "codearts", "enabled": true,
+            "action": "switch_account", "cooldown": "deprioritize",
+            "fallbackSeconds": 1800, "fallbackCapSeconds": 1800, "scope": "account"
+        })).unwrap();
+        snapshot.settings.overrides.push(balance);
+        let class = UpstreamErrorClass::Fatal { status: 400, message: "余额不足".into(), upstream_code: None };
+        let body = json!({"type": "invalid_request_error", "message": "余额不足"});
+        let decision = decide_with_declared(&snapshot, &DeclaredErrorPolicy::default(), "codearts", "deepseek-v4.1-flash-1017", &class, 400, &body, false, false);
+        assert_eq!(decision.kind, ErrorKind::Balance);
+    }
+
+    #[test]
+    fn unclassified_400_still_matches_balance_exception() {
+        let mut snapshot = ErrorPolicySnapshot::default();
+        let balance: ErrorRule = serde_json::from_value(json!({
+            "id": "plugin:codearts:balance", "name": "余额", "kind": "balance",
+            "statuses": [400], "provider": "codearts", "enabled": true,
+            "action": "switch_account", "cooldown": "deprioritize",
+            "fallbackSeconds": 1800, "fallbackCapSeconds": 1800, "scope": "account"
+        })).unwrap();
+        snapshot.settings.overrides.push(balance);
+        let class = UpstreamErrorClass::Fatal { status: 400, message: "余额不足".into(), upstream_code: None };
+        let decision = decide_with_declared(&snapshot, &DeclaredErrorPolicy::default(), "codearts", "deepseek-v4.1-flash-1017", &class, 400, &json!({"message": "余额不足"}), false, false);
+        assert_eq!(decision.kind, ErrorKind::Balance);
+    }
 
     #[test]
     fn nested_402_in_429_is_classified_as_account_balance() {

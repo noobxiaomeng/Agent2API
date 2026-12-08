@@ -68,8 +68,12 @@ pub(crate) fn decide_with_declared(snapshot: &config::ErrorPolicySnapshot, decla
     let code_refs: Vec<&str> = codes.iter().map(String::as_str).collect();
     let classified = evidence::match_classification(&declared.classifications, status, &codes);
     let mut kind = evidence::kind(provider, class, status, &code, &codes, &declared.classifications);
+    let explicit_bad_request = matches!(status, 400 | 413 | 422)
+        && codes.iter().any(|code| matches!(code.as_str(), "invalid_request_error" | "invalid_request" | "codearts_invalid_input"))
+        && !evidence::balance_message_signal(body, class);
     if (kind == ErrorKind::Unknown || (matches!(status, 400 | 403 | 409) && kind == ErrorKind::BadRequest))
         && !(local && matches!(code.as_str(), "bad_params" | "plugin_request_too_large" | "web_tools_invalid_request"))
+        && !explicit_bad_request
     {
         if let Some(inferred) = settings.infer_exception_kind(&declared.rules, status, &code_refs, provider, model) {
             kind = inferred;
@@ -101,6 +105,7 @@ pub(crate) fn decide_with_declared(snapshot: &config::ErrorPolicySnapshot, decla
     };
     let account_model = matches!(code.as_str(), "account_model_unavailable" | "account_model_permissions_unknown" | "model_not_available_for_account");
     let hard_stop = explicit_stop
+        || explicit_bad_request
         || evidence::hard_stop(status, &code, &codes)
         || (rule_source != RuleSource::Override && classified.is_some_and(|c| c.hard_stop))
         || local && matches!(code.as_str(), "bad_params" | "plugin_request_too_large" | "web_tools_invalid_request")

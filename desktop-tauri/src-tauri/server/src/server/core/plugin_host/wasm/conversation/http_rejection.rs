@@ -415,6 +415,7 @@ fn is_codearts_rejection(value: &Value) -> bool {
         || code_lower.starts_with("inferhub.001001011")
         || code_lower.starts_with("inferhub.001001017")
         || code_lower.starts_with("tm.00000001")
+        || code_lower == "codearts_invalid_input"
         || code_lower == "model_not_found"
         || code_lower == "4000"
         || msg_lower.contains("is not multimodal")
@@ -645,6 +646,17 @@ mod tests {
         lease.close();
         assert!(!guard.blocked(), "CodeArts 200+429 SSE 拒单后应允许换账号");
         assert!(guard.open_call().is_ok());
+    }
+
+    #[test]
+    fn codearts_sse_input_too_large_unlocks_replay() {
+        let head = json!({ "status": 200, "headers": { "Content-Type": "text/event-stream" } });
+        let (guard, lease, mut observer) = open_frozen("codearts", &head);
+        observer.observe(&encode_chunk(b"data: {\"error\":{\"code\":\"codearts_invalid_input\",\"message\":\"request exceeds 10 MiB\"}}\n\n"));
+        observer.observe(&done_chunk());
+        observer.finish_on_close();
+        lease.close();
+        assert!(!guard.blocked(), "首内容前明确的输入超限拒单不应被当成已受理");
     }
 
     #[test]

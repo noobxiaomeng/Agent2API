@@ -272,6 +272,12 @@ pub(in crate::server::core::plugin_host) struct ConversationCall {
 impl ConversationCall {
     pub(super) fn request_id(&self) -> &str { &self.request }
 
+    pub(super) fn note_body_bytes(&self, bytes: usize) {
+        if let Some(telemetry) = self.telemetry.upgrade() {
+            telemetry.note_attempt_body_bytes(bytes.min(i64::MAX as usize) as i64);
+        }
+    }
+
     pub(super) fn note_upstream_protocol(&self, protocol: &str) {
         if let Some(telemetry) = self.telemetry.upgrade() {
             telemetry.note_upstream_protocol(protocol);

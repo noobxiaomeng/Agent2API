@@ -458,6 +458,9 @@ impl Context {
                         if params["headers"]["User-Session-Id"].as_str() != Some(session.id.as_str()) { return Err(super::error("CodeArts 对话的会话编号与心跳不符")); }
                         let client = session.client.client().map_err(|_| super::error("CodeArts 原出口已关闭"))?.clone();
                         let body = super::http::body(self, &params, deadline)?;
+                        if let Some(script::RequestBody::Bytes(bytes)) = &body {
+                            if let Some(call) = &self.conversation { call.note_body_bytes(bytes.len()); }
+                        }
                         deadline.check()?;
                         self.guard_http_submission(&params)?;
                         let opened = script::open_pinned_body(&params, body, client, deadline.cap_at(self.call_deadline)).await;
@@ -480,6 +483,16 @@ impl Context {
                     Some(handle) => handle.read().await,
                     None => Err(super::error("当前调用的 HTTP 连接已结束")),
                 };
+                if let Err(error) = &result {
+                    let kind = match error.code.as_deref() {
+                        Some("aborted") => "cancelled",
+                        Some("timeout") => "timeout",
+                        _ if error.code.as_deref().is_some_and(|code| code.starts_with("stream_read:")) =>
+                            super::super::script::read_failure_kind_code(error.code.as_deref().unwrap_or("")),
+                        _ => "read_error",
+                    };
+                    self.progress.http_read_error(&id, kind, true);
+                }
                 self.observe_http_rejection(&id, &result);
                 if let (Some(turn),Ok(value)) = (&mut self.doubao_turn,&result) {
                     if let Err(error) = super::doubao_turn::observe(turn,&id,value) { self.forget_http(&id); return Err(error); }

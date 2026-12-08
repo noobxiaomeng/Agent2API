@@ -48,7 +48,7 @@ pub fn refresh_catalog() -> serde_json::Value {
 pub(super) use trace::{find as capture_for_trace, register as register_trace};
 pub(super) use transport::{
     clear as clear_transport, close as close_http, convert as convert_request, open, open_body_with_policy, open_frozen_once, open_pinned, open_pinned_body, RequestBody,
-    read as read_http, resolve_proxy, HttpDeadline, HttpHandle,
+    read as read_http, read_failure_kind_code, resolve_proxy, HttpDeadline, HttpHandle,
 };
 
 pub const HOST_ID: &str = "agent2api-script-host";

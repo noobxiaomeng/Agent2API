@@ -36,6 +36,22 @@ pub(super) fn receive(store: &AccountStore, level: &str, message: &str, context:
             data.insert(key.to_string(), value.clone());
         }
     }
+    if context.get("diagnostic").and_then(Value::as_str) == Some("codearts_request_reduction") {
+        data.insert("diagnostic".into(), json!("codearts_request_reduction"));
+        for key in ["beforeBytes", "afterBytes", "reasoningBlocks", "withinLimit"] {
+            if let Some(value) = context.get(key).filter(|value| value.is_boolean() || value.is_number()) {
+                data.insert(key.into(), value.clone());
+            }
+        }
+    }
+    if context.get("diagnostic").and_then(Value::as_str) == Some("trae_tool_protocol") {
+        data.insert("diagnostic".into(), json!("trae_tool_protocol"));
+        for key in ["toolCalls", "toolChunks", "toolIdSeen", "toolIndexSeen", "argumentBytes", "incompleteTools", "terminalSeen"] {
+            if let Some(value) = context.get(key).filter(|value| value.is_boolean() || value.is_number()) {
+                data.insert(key.into(), value.clone());
+            }
+        }
+    }
     let category = context
         .get("category")
         .and_then(Value::as_str)

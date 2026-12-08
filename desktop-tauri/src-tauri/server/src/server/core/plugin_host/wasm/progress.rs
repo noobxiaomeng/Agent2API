@@ -1,6 +1,6 @@
-mod sse;
+use serde_json::{json, Value};
 
-use serde_json::Value;
+mod sse;
 
 use sse::Payload;
 
@@ -9,12 +9,20 @@ pub(super) struct Progress {
     upstream_bytes: u64,
     pending_bytes: u64,
     output_bytes: u64,
+    read_chunks: u64,
+    response_seen: bool,
+    last_read: Option<&'static str>,
+    last_read_ended: bool,
+    last_read_after_ms: u64,
+    last_data_at: Option<std::time::Instant>,
+    failure_diagnostics: Option<Value>,
     http: std::collections::HashMap<String, Payload>,
     catpaw: Option<Payload>,
 }
 
 impl Progress {
     pub(super) fn http_open(&mut self, id: &str, sse: bool) {
+        self.response_seen = true;
         self.http.insert(id.to_string(), Payload::new(sse));
     }
 
@@ -23,11 +31,38 @@ impl Progress {
         if result["done"] == true {
             let bytes = payload.finish();
             self.http.remove(id);
+            self.http_read_error(id, "eof", true);
             self.credit(bytes);
         } else if let Some(bytes) = decode(result.get("data")) {
+            self.read_chunks = self.read_chunks.saturating_add(1);
+            self.last_data_at = Some(std::time::Instant::now());
+            self.last_read = Some("data");
+            self.last_read_ended = false;
             let bytes = payload.push(&bytes);
             self.credit(bytes);
         }
+    }
+
+    pub(super) fn http_read_error(&mut self, id: &str, kind: &'static str, ended: bool) {
+        self.last_read = Some(kind);
+        self.last_read_ended = ended;
+        self.last_read_after_ms = self.last_data_at.map_or(0, |at| at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+        self.http.remove(id);
+        if ended && !matches!(kind, "data" | "eof") {
+            self.failure_diagnostics = Some(self.snapshot());
+        }
+    }
+
+    pub(super) fn failure_snapshot(&self) -> Option<Value> { self.failure_diagnostics.clone() }
+
+    pub(super) fn snapshot(&self) -> Value {
+        json!({
+            "readChunks": self.read_chunks,
+            "responseSeen": self.response_seen,
+            "lastRead": self.last_read,
+            "lastReadEnded": self.last_read_ended,
+            "lastReadAfterMs": self.last_read_after_ms,
+        })
     }
 
     pub(super) fn http_close(&mut self, id: &str) { self.http.remove(id); }

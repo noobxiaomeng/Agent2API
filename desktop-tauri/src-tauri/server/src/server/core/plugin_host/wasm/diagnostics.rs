@@ -185,6 +185,9 @@ impl Invocation {
         snapshot["inputBytes"] = json!(input_bytes);
         snapshot["upstreamPayloadBytes"] = json!(context.progress.upstream_bytes());
         snapshot["outputBytes"] = json!(context.progress.output_bytes());
+        if let Some(failure) = context.progress.failure_snapshot() {
+            snapshot["streamRead"] = failure;
+        }
         snapshot["hostCalls"] = json!(context.calls);
         snapshot["memoryBytes"] = json!(limits.linear_bytes);
         let large_payload_call = self.method == proto::methods::gateway::CONVERSATION
@@ -221,6 +224,9 @@ impl Invocation {
         }
         data.insert("durationMs".into(), json!(self.started.elapsed().as_millis() as u64));
         data.insert("compute".into(), state.snapshot.clone());
+        if let Some(snapshot) = state.snapshot.get("streamRead").cloned() {
+            data.insert("streamRead".into(), snapshot);
+        }
         drop(state);
         crate::server::logging::log_event(summary.level, "plugin", summary.message, Some(Value::Object(data)));
     }
@@ -229,6 +235,83 @@ impl Invocation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    fn test_context() -> (Context, Budget, Limits) {
+        let pack: proto::PackManifest = serde_json::from_value(json!({
+            "id": "diagnostic-test", "name": "diagnostic-test", "version": "0.0.0",
+            "protocol": proto::PROTOCOL_VERSION,
+            "providers": [{"id": "trae", "label": "test"}],
+            "entry": {"wasm32-unknown-unknown": "test.wasm"}
+        })).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("test.wasm"), []).unwrap();
+        let options = super::super::manifest::read_bytes(directory.path(), &pack, br#"{"abi":1,"requires":[],"origins":[]}"#).unwrap();
+        let shared = super::super::context::Shared::new(options, Arc::new(crate::server::core::plugin_host::tests::TestCallbacks));
+        let context = Context::new(shared, &json!({}), None, tokio::time::Instant::now());
+        (context, Budget::new(true, false), Limits { store: wasmtime::StoreLimitsBuilder::new().build(), exhausted: false, reason: None,
+            memory: Default::default(), baseline: 0, linear_bytes: 0, table_bytes: 0 })
+    }
+
+    #[test]
+    fn finish_publishes_stream_read_only_for_failed_invocation() {
+        let (mut context, budget, limits) = test_context();
+        context.progress.http_open("connection", true);
+        context.progress.http_read_error("connection", "connection_reset", true);
+        let invocation = Invocation::new("trae", proto::methods::gateway::CONVERSATION, "test", false, "", None);
+        invocation.capture(&budget, None, &context, &limits, 0, None);
+        let result = Err(proto::WireError::with_code("upstream interrupted", "plugin_protocol_error"));
+        invocation.finish(&result);
+        assert_eq!(invocation.state.lock().unwrap().snapshot["streamRead"]["lastRead"], json!("connection_reset"));
+    }
+
+    #[test]
+    fn finish_does_not_publish_stream_read_for_success() {
+        let (mut context, budget, limits) = test_context();
+        context.progress.http_open("connection", true);
+        context.progress.http_read("connection", &json!({"data": "aA==", "done": false}));
+        context.progress.http_read("connection", &json!({"done": true}));
+        let invocation = Invocation::new("trae", proto::methods::gateway::CONVERSATION, "test", false, "", None);
+        invocation.capture(&budget, None, &context, &limits, 0, None);
+        invocation.finish(&Ok(Value::Null));
+        assert!(invocation.state.lock().unwrap().snapshot.get("streamRead").is_none());
+    }
+
+    #[test]
+    fn ordinary_eof_is_not_a_stream_failure() {
+        let mut progress = super::super::progress::Progress::default();
+        progress.http_open("connection", true);
+        progress.http_read("connection", &json!({"done": true}));
+        assert!(progress.failure_snapshot().is_none());
+    }
+
+    #[test]
+    fn failed_stream_read_has_persistent_failure_diagnostics() {
+        let mut progress = super::super::progress::Progress::default();
+        progress.http_open("connection", true);
+        progress.http_read_error("connection", "connection_reset", true);
+        let snapshot = progress.failure_snapshot().expect("failed read is retained");
+        assert_eq!(snapshot["lastRead"], json!("connection_reset"));
+        assert_eq!(snapshot["responseSeen"], json!(true));
+    }
+
+    #[test]
+    fn failure_diagnostics_include_only_bounded_protocol_counters() {
+        let mut progress = super::super::progress::Progress::default();
+        progress.http_open("connection", true);
+        progress.http_read("connection", &json!({"data": "aA==", "done": false}));
+        progress.http_read_error("connection", "connection_reset", true);
+        let snapshot = progress.failure_snapshot().expect("failure counters are retained");
+        assert_eq!(snapshot["readChunks"], json!(1));
+        assert_eq!(snapshot["responseSeen"], json!(true));
+        assert_eq!(snapshot["lastRead"], json!("connection_reset"));
+        assert_eq!(snapshot["lastReadEnded"], json!(true));
+        assert_eq!(snapshot["lastReadAfterMs"].as_u64().is_some(), true);
+        assert!(!snapshot.to_string().contains("tool_calls"));
+        assert!(!snapshot.to_string().contains("arguments"));
+        assert!(!snapshot.to_string().contains("Authorization"));
+        assert!(!snapshot.to_string().contains("secret"));
+    }
 
     #[test]
     fn usage_query_proxy_failure_is_debug_with_specific_reason_and_detail() {
