@@ -11,9 +11,11 @@ pub(super) struct Progress {
     output_bytes: u64,
     read_chunks: u64,
     response_seen: bool,
+    http_version: Option<&'static str>,
     last_read: Option<&'static str>,
     last_read_ended: bool,
     last_read_after_ms: u64,
+    max_chunk_gap_ms: u64,
     last_data_at: Option<std::time::Instant>,
     failure_diagnostics: Option<Value>,
     http: std::collections::HashMap<String, Payload>,
@@ -26,6 +28,10 @@ impl Progress {
         self.http.insert(id.to_string(), Payload::new(sse));
     }
 
+    pub(super) fn http_version(&mut self, version: &str) {
+        self.http_version = Some(match version { "h1" => "h1", "h2" => "h2", _ => "unknown" });
+    }
+
     pub(super) fn http_read(&mut self, id: &str, result: &Value) {
         let Some(payload) = self.http.get_mut(id) else { return; };
         if result["done"] == true {
@@ -35,7 +41,11 @@ impl Progress {
             self.credit(bytes);
         } else if let Some(bytes) = decode(result.get("data")) {
             self.read_chunks = self.read_chunks.saturating_add(1);
-            self.last_data_at = Some(std::time::Instant::now());
+            let now = std::time::Instant::now();
+            if let Some(previous) = self.last_data_at {
+                self.max_chunk_gap_ms = self.max_chunk_gap_ms.max(previous.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+            }
+            self.last_data_at = Some(now);
             self.last_read = Some("data");
             self.last_read_ended = false;
             let bytes = payload.push(&bytes);
@@ -62,6 +72,8 @@ impl Progress {
             "lastRead": self.last_read,
             "lastReadEnded": self.last_read_ended,
             "lastReadAfterMs": self.last_read_after_ms,
+            "maxChunkGapMs": self.max_chunk_gap_ms,
+            "httpVersion": self.http_version,
         })
     }
 
