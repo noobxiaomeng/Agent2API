@@ -1387,3 +1387,20 @@ pub struct AutoContinuePatch {
     /// `AUTO_CONTINUE_MIN_ROUNDS..=AUTO_CONTINUE_MAX_ROUNDS` 校验过。
     pub max_rounds: Option<i64>,
 }
+
+pub const KEY_RESULT_GUARD: &str = "resultGuard";
+pub const RESULT_GUARD_DEFAULT_BUFFER_BYTES: i64 = 64 * 1024 * 1024;
+pub const RESULT_GUARD_MIN_BUFFER_BYTES: i64 = 1024 * 1024;
+pub const RESULT_GUARD_MAX_BUFFER_BYTES: i64 = 256 * 1024 * 1024;
+pub const RESULT_GUARD_DEFAULT_CONCURRENT: i64 = 1;
+pub const RESULT_GUARD_MAX_CONCURRENT: i64 = 4;
+pub const RESULT_GUARD_DEFAULT_TOKEN_BUDGET: i64 = 1_000_000;
+pub const RESULT_GUARD_MAX_TOKEN_BUDGET: i64 = 100_000_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResultGuardPatch {
+    pub enabled: Option<bool>,
+    pub max_buffered_bytes: Option<i64>,
+    pub max_concurrent: Option<i64>,
+    pub recovery_token_budget: Option<i64>,
+}

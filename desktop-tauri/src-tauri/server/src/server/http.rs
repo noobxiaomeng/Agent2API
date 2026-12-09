@@ -878,6 +878,10 @@ pub fn panel_router(state: ServerState) -> Router {
             "/api/auto-continue",
             get(api::auto_continue::get_auto_continue).put(api::auto_continue::put_auto_continue),
         )
+        .route(
+            "/api/result-guard",
+            get(api::result_guard::get_result_guard).put(api::result_guard::put_result_guard),
+        )
         // ── 会话图片压缩（默认开）──
         // 与 /api/auto-continue 同一族（GET 读 / PUT 写、改的是发给上游的
         // 字节）：开关 + 长边 / 质量 / 阈值三项一起挂在同一条端点上。挂 protected

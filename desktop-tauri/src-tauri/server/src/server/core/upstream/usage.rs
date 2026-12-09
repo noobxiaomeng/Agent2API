@@ -42,7 +42,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 mod attempt;
 mod vision;
@@ -544,6 +544,7 @@ pub struct RequestTelemetry {
     inner: Mutex<TelemetrySnapshot>,
     /// 请求安全状态独立于统计快照；attempt、首响及用量清理均不能替换或解除它。
     replay_guard: Arc<super::replay_guard::ReplayGuard>,
+    recovery: bool,
     model_key: Option<Arc<crate::server::config::model_key_source::Source>>,
     prompt_request: Mutex<Option<crate::server::core::prompt::rules::Request>>,
     catpaw_output: Mutex<Option<Arc<crate::server::core::plugin_host::wasm::CatPawOutputSlot>>>,
@@ -587,6 +588,7 @@ impl RequestTelemetry {
         Self {
             inner: Mutex::new(TelemetrySnapshot::default()),
             replay_guard,
+            recovery: false,
             model_key: None,
             prompt_request: Mutex::new(None),
             catpaw_output: Mutex::new(None),
@@ -632,6 +634,56 @@ impl RequestTelemetry {
         telemetry.ensure_id(&self.id());
         telemetry.set_cancel_token(cancel);
         Arc::new(telemetry)
+    }
+
+    pub(crate) fn recovery_branch(&self) -> Arc<Self> {
+        let mut telemetry = Self::new();
+        telemetry.replay_guard = Arc::new(super::replay_guard::ReplayGuard::new_recovery());
+        telemetry.recovery = true;
+        telemetry.model_key = self.model_key.clone();
+        telemetry.prompt_request = Mutex::new(self.prompt_request());
+        telemetry.ensure_id(&self.id());
+        if let Some(cancel) = self.cancel_token() { telemetry.set_cancel_token(cancel); }
+        Arc::new(telemetry)
+    }
+
+    pub(crate) fn note_recovery_skip(&self, reason: &str) {
+        let mut guard = self.lock();
+        let mut route = guard.route.take().unwrap_or_else(|| json!({}));
+        route["resultGuard"] = json!({"recoveryAttempts": 0, "outcome": "skipped", "reason": reason});
+        guard.route = Some(route);
+        guard.route_revision = guard.route_revision.wrapping_add(1);
+    }
+
+    pub(crate) fn merge_recovery(&self, recovery: &Arc<Self>, outcome: &str, attempts: u64) {
+        let recovered = recovery.snapshot();
+        let mut guard = self.lock();
+        guard.attempts += recovered.attempts;
+        let mut details = guard.attempts_detail.clone();
+        details.extend(recovered.attempts_detail.iter().cloned());
+        guard.attempts_detail = details.into_iter().take(24).collect();
+        if outcome == "success" {
+            guard.provider = recovered.provider;
+            guard.account_id = recovered.account_id;
+            guard.account_name = recovered.account_name;
+            guard.upstream_model = recovered.upstream_model;
+            guard.upstream_reasoning = recovered.upstream_reasoning;
+            guard.upstream_protocol = recovered.upstream_protocol;
+            guard.prompt_tokens += recovered.prompt_tokens;
+            guard.completion_tokens += recovered.completion_tokens;
+            guard.total_tokens += recovered.total_tokens;
+            guard.cache_read_tokens += recovered.cache_read_tokens;
+            guard.cache_creation_tokens += recovered.cache_creation_tokens;
+            guard.cache_creation_1h_tokens += recovered.cache_creation_1h_tokens;
+            guard.reasoning_tokens += recovered.reasoning_tokens;
+            guard.credit = match (guard.credit, recovered.credit) { (Some(a), Some(b)) => Some(a + b), (a, b) => a.or(b) };
+            guard.error = None;
+        }
+        let mut route = guard.route.take().unwrap_or_else(|| json!({}));
+        route["resultGuard"] = json!({"recoveryAttempts": attempts, "outcome": outcome,
+            "recoveryTokens": recovered.total_tokens, "recoveryCredit": recovered.credit});
+        guard.route = Some(route);
+        guard.route_revision = guard.route_revision.wrapping_add(1);
     }
 
     fn mirror_target(&self) -> Option<Arc<RequestTelemetry>> {
@@ -743,6 +795,8 @@ impl RequestTelemetry {
     }
 
     /// 不进入统计快照或插件参数；调用方只能借用现有对象，不能替换它。
+    pub(crate) fn is_recovery(&self) -> bool { self.recovery }
+
     pub(crate) fn replay_guard(&self) -> &Arc<super::replay_guard::ReplayGuard> {
         &self.replay_guard
     }

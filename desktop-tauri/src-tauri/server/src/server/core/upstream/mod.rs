@@ -66,6 +66,7 @@ mod payload;
 mod parallel_exec;
 mod parallel_loop;
 mod provider_loop;
+mod result_guard;
 mod plugin_forward;
 pub(crate) mod replay_guard;
 pub(crate) mod retry_after;
@@ -282,6 +283,7 @@ pub(crate) fn plugin_session_id(headers: &HeaderMap, body: &Value) -> String {
 }
 
 /// 转发结果：要么是可直接下发的流，要么是聚合好的 JSON
+pub type Downstream = Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send + Unpin>;
 pub enum ForwardOutcome {
     /// 流式：上游状态码 + SSE 帧流（已经过 reasoning 合并）
     Stream {
@@ -406,6 +408,14 @@ impl UpstreamService {
     ///   - **槽位一直占到大半个响应结束**（流式请求也一样，见 InFlightGuard）。
     pub async fn forward(&self, request: ForwardRequest) -> Result<ForwardOutcome, GatewayError> {
         self.forward_request(request, None, false, false, None, false, None).await
+    }
+
+    pub async fn forward_recovery(&self, request: ForwardRequest) -> Result<ForwardOutcome, GatewayError> {
+        if !request.telemetry.is_recovery() {
+            return Err(GatewayError::with_status(409, "只有可信结果保障分支能开启补救调用")
+                .with_code("result_guard_not_recovery"));
+        }
+        self.forward(request).await
     }
 
     pub async fn forward_native(&self, request: ForwardRequest, native: crate::server::core::protocol::native::NativeRequest) -> Result<ForwardOutcome, GatewayError> {
@@ -618,7 +628,7 @@ impl UpstreamService {
         // （body / headers）同样以借用形式进了 context，直接 `&request.allowed_providers`
         // 会因为「同时持有 request 的可变借用（上面改过 body）」而借不过 ——
         // 移出后所有权清晰，也不必再多一次克隆。
-        let key_scope = request.allowed_providers;
+        let key_scope = request.allowed_providers.clone();
         // 钉住的账号与它同样处理：ownership 移出来、借给 context，
         // 于是 `request` 在下面不再被借用（理由同上一条）
         let pinned_account = request.pinned_account;
@@ -655,6 +665,12 @@ impl UpstreamService {
             proxy_override: proxy_override.as_ref(),
         };
         let outcome = vision_compat::forward(self, context, &mut slot, &mut connections).await?;
+        let outcome = match outcome {
+            ForwardOutcome::Stream { status, stream } if result_guard::eligible(&request.telemetry, request.stream) => {
+                ForwardOutcome::Stream { status, stream: result_guard::Guard::new(self.clone(), request.body.clone(), request.client_headers.clone(), request.telemetry.clone(), request.allowed_providers.clone()).stream(stream) }
+            }
+            other => other,
+        };
         let outcome = if let Some(resumed) = resumed_vision {
             vision_compat::rewrite(outcome, &resumed.requested, self, request.telemetry.clone())
         } else { outcome };

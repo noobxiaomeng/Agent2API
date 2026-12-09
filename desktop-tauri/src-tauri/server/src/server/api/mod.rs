@@ -188,6 +188,7 @@ pub mod vision_compat;
 pub mod web_tools;
 mod vision_compat_record;
 pub mod retry_api;
+pub mod result_guard;
 pub(crate) mod request_prepare;
 // 开发者角色兼容开关（GET/PUT /api/developer-role-compat）：与 /api/sanitize
 // 同形的单开关端点，转换实施点在 `core::upstream::payload` 的 send_body，

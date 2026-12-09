@@ -35,6 +35,7 @@ struct State {
     active_generation: Option<u64>,
     frozen_generation: Option<u64>,
     rejection_verified_generation: Option<u64>,
+    recovery_used: bool,
 }
 
 impl ReplayGuard {
@@ -48,6 +49,7 @@ impl ReplayGuard {
                 active_generation: None,
                 frozen_generation: None,
                 rejection_verified_generation: None,
+                recovery_used: false,
             }),
         }
     }
@@ -101,6 +103,27 @@ impl ReplayGuard {
                 state.rejection_verified_generation = None;
             }
         }
+    }
+
+    pub(super) fn open_controlled_recovery(self: &Arc<Self>) -> Result<CallLease, ReplayError> {
+        let mut state = self.lock()?;
+        if state.active_generation.is_some() {
+            return Err(ReplayError::CallActive);
+        }
+        if !state.permanent_block || state.recovery_used {
+            return Err(ReplayError::Blocked);
+        }
+        state.recovery_used = true;
+        state.blocked = false;
+        state.permanent_block = false;
+        state.frozen_generation = None;
+        state.rejection_verified_generation = None;
+        drop(state);
+        self.open_call()
+    }
+
+    pub(crate) fn new_recovery() -> Self {
+        Self::new()
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, State>, ReplayError> {
@@ -198,5 +221,36 @@ impl PreparationRef {
             state.permanent_block = true;
             state.rejection_verified_generation = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn controlled_recovery_is_single_use_and_does_not_weaken_normal_calls() {
+        let guard = Arc::new(ReplayGuard::new());
+        let lease = guard.open_call().unwrap();
+        lease.preparation().freeze().unwrap();
+        lease.preparation().lock_permanent_replay_block();
+        drop(lease);
+        assert!(matches!(guard.open_call(), Err(ReplayError::Blocked)));
+        let recovery = match guard.open_controlled_recovery() { Ok(lease) => lease, Err(_) => panic!("首个受控恢复代次应获准") };
+        drop(recovery);
+        assert!(guard.open_controlled_recovery().is_err(), "补救最多一个受控代次");
+    }
+
+    #[test]
+    fn recovery_requires_terminal_permanent_block() {
+        let guard = Arc::new(ReplayGuard::new());
+        assert!(matches!(guard.open_controlled_recovery(), Err(ReplayError::Blocked)));
+    }
+
+    #[test]
+    fn active_attempt_cannot_be_replaced_by_recovery() {
+        let guard = Arc::new(ReplayGuard::new());
+        let _lease = guard.open_call().unwrap();
+        assert!(matches!(guard.open_controlled_recovery(), Err(ReplayError::CallActive)));
     }
 }

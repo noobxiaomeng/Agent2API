@@ -61,7 +61,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 use crate::server::db::Db;
 
@@ -1129,6 +1129,24 @@ pub fn with_raw<R>(reader: impl FnOnce(&Map<String, Value>) -> R) -> Option<R> {
     let guard = CONFIG.read().ok()?;
     let config = guard.as_ref()?;
     Some(reader(config.raw()))
+}
+
+pub fn result_guard_enabled() -> bool {
+    with_raw(|raw| raw.get(KEY_RESULT_GUARD).and_then(Value::as_object)
+        .and_then(|fields| fields.get("enabled")).and_then(Value::as_bool).unwrap_or(false))
+        .unwrap_or(false)
+}
+
+pub fn set_result_guard_patch(patch: ResultGuardPatch) -> bool {
+    update(|config| {
+        let object = config.raw.entry(KEY_RESULT_GUARD).or_insert_with(|| json!({}));
+        if !object.is_object() { *object = json!({}); }
+        let Some(fields) = object.as_object_mut() else { return; };
+        if let Some(value) = patch.enabled { fields.insert("enabled".into(), json!(value)); }
+        if let Some(value) = patch.max_buffered_bytes { fields.insert("maxBufferedBytes".into(), json!(value)); }
+        if let Some(value) = patch.max_concurrent { fields.insert("maxConcurrent".into(), json!(value)); }
+        if let Some(value) = patch.recovery_token_budget { fields.insert("recoveryTokenBudget".into(), json!(value)); }
+    })
 }
 
 /// 只取网关面跨域访问开关的轻量读取（**不克隆整份 raw**）。
