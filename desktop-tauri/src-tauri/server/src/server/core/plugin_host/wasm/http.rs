@@ -147,6 +147,9 @@ impl Context {
                 value.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("text/event-stream"))
         });
         self.progress.http_open(&id, sse);
+        if let Some(version) = result.get("http_version").and_then(Value::as_str) {
+            self.progress.http_version(version);
+        }
         self.resources.insert(id.clone(), "http");
         self.http_handles.insert(id.clone(), handle);
         if let Err(error) = deadline.check() { self.forget_http(&id); return Err(error); }

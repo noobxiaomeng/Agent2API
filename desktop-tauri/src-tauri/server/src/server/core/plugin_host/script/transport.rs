@@ -220,8 +220,13 @@ async fn open_inner(params: &Value, body: Option<RequestBody>, pinned: Option<re
     let headers_raw: Vec<(String, String)> = response.headers().iter().filter_map(|(name, value)| {
         value.to_str().ok().map(|value| (name.as_str().to_string(), value.to_string()))
     }).collect();
+    let http_version = match response.version() {
+        reqwest::Version::HTTP_09 | reqwest::Version::HTTP_10 | reqwest::Version::HTTP_11 => "h1",
+        reqwest::Version::HTTP_2 => "h2",
+        _ => "unknown",
+    };
     let result = json!({ "id": handle.id(), "status": response.status().as_u16(), "headers": headers,
-        "headers_raw": headers_raw, "url": response.url().as_str() });
+        "headers_raw": headers_raw, "http_version": http_version, "url": response.url().as_str() });
     download.check()?;
     *guard = Some(response);
     download.check()?;
@@ -298,6 +303,7 @@ mod read_failure_tests {
         });
         let (head, handle) = open_body_with_policy(&params, None, false, HttpDeadline::default()).await.unwrap();
         assert_eq!(head["status"], 200);
+        assert_eq!(head["http_version"].as_str(), Some("h1"));
         let first = handle.read().await.unwrap();
         assert!(first["data"].as_str().is_some());
         let error = handle.read().await.unwrap_err();

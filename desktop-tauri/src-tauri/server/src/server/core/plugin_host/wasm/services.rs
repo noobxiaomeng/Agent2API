@@ -553,6 +553,27 @@ impl Context {
                 }
                 Ok(Value::Null)
             }
+            "log" => {
+                let level = params.get("level").and_then(Value::as_str)
+                    .filter(|value| value.len() <= 16)
+                    .ok_or_else(|| super::error("插件日志级别无效"))?;
+                let message = params.get("message").and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty() && value.chars().count() <= 200)
+                    .ok_or_else(|| super::error("插件日志消息无效"))?;
+                let context = params.get("context").filter(|value| value.is_object())
+                    .cloned().ok_or_else(|| super::error("插件日志上下文必须是对象"))?;
+                let context = if context.get("diagnostic").and_then(Value::as_str) == Some("codearts_stream_terminal") {
+                    let mut context = context;
+                    if let Some(error) = self.progress.failure_snapshot()
+                        .and_then(|value| value.get("lastRead").and_then(Value::as_str).map(str::to_string))
+                    {
+                        context["readError"] = json!(error);
+                    }
+                    context
+                } else { context };
+                self.shared.callbacks.log_context(level.to_string(), message.to_string(), context);
+                Ok(Value::Null)
+            }
             _ => Err(proto::WireError::with_code("插件请求了未支持的主程序能力", proto::WireError::NO_METHOD)),
         }
     }

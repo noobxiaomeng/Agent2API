@@ -237,7 +237,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    fn test_context() -> (Context, Budget, Limits) {
+    fn test_context_with_callbacks(callbacks: Arc<dyn crate::server::core::plugin_host::GatewayCallbacks>) -> (Context, Budget, Limits) {
         let pack: proto::PackManifest = serde_json::from_value(json!({
             "id": "diagnostic-test", "name": "diagnostic-test", "version": "0.0.0",
             "protocol": proto::PROTOCOL_VERSION,
@@ -247,10 +247,135 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("test.wasm"), []).unwrap();
         let options = super::super::manifest::read_bytes(directory.path(), &pack, br#"{"abi":1,"requires":[],"origins":[]}"#).unwrap();
-        let shared = super::super::context::Shared::new(options, Arc::new(crate::server::core::plugin_host::tests::TestCallbacks));
+        let shared = super::super::context::Shared::new(options, callbacks);
         let context = Context::new(shared, &json!({}), None, tokio::time::Instant::now());
         (context, Budget::new(true, false), Limits { store: wasmtime::StoreLimitsBuilder::new().build(), exhausted: false, reason: None,
             memory: Default::default(), baseline: 0, linear_bytes: 0, table_bytes: 0 })
+    }
+
+    fn test_context() -> (Context, Budget, Limits) {
+        test_context_with_callbacks(Arc::new(crate::server::core::plugin_host::tests::TestCallbacks))
+    }
+
+    #[tokio::test]
+    async fn wasm_log_context_reaches_existing_diagnostic_whitelist() {
+        let (mut context, _, _) = test_context();
+        let result = context.invoke("log", json!({
+            "level": "info", "message": "Trae 工具流诊断", "context": {
+                "diagnostic": "trae_tool_protocol", "toolCalls": 1,
+                "toolChunks": 2, "incompleteTools": 1, "terminalSeen": true
+            }
+        })).await.expect("WASM log 必须进入既有诊断接收器，而不是 NO_METHOD");
+        assert_eq!(result, Value::Null);
+    }
+
+    #[tokio::test]
+    async fn wasm_log_rejects_unbounded_or_non_object_input() {
+        let (mut context, _, _) = test_context();
+        let result = context.invoke("log", json!({
+            "level": "info", "message": "x".repeat(201), "context": {}
+        })).await;
+        assert!(result.is_err(), "超长诊断消息必须拒绝");
+        let result = context.invoke("log", json!({
+            "level": "info", "message": "diagnostic", "context": "not an object"
+        })).await;
+        assert!(result.is_err(), "非对象诊断上下文必须拒绝");
+    }
+
+    struct ReceiverCallbacks {
+        store: crate::server::core::account_store::AccountStore,
+        records: Arc<std::sync::Mutex<Vec<crate::server::logs_store::LogEntry>>>,
+    }
+
+    impl ReceiverCallbacks {
+        fn new(store: crate::server::core::account_store::AccountStore, records: Arc<std::sync::Mutex<Vec<crate::server::logs_store::LogEntry>>>) -> Self {
+            Self { store, records }
+        }
+    }
+
+    impl crate::server::core::plugin_host::GatewayCallbacks for ReceiverCallbacks {
+        fn store_get(&self, _provider: String, _account: String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, proto::WireError>> + Send + '_>> {
+            Box::pin(async { Ok(Value::Null) })
+        }
+        fn store_list(&self, _provider: String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, proto::WireError>> + Send + '_>> {
+            Box::pin(async { Ok(json!([])) })
+        }
+        fn store_update(&self, _account: String, _expect: Value, _secret: Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, proto::WireError>> + Send + '_>> {
+            Box::pin(async { Ok(Value::Null) })
+        }
+        fn store_mark_limited(&self, _account: String, _model: String, _reset_at: Option<i64>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), proto::WireError>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn ledger_get(&self, _account: String, _kind: String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, proto::WireError>> + Send + '_>> {
+            Box::pin(async { Ok(Value::Null) })
+        }
+        fn ledger_put(&self, _account: String, _kind: String, _value: Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), proto::WireError>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn settings_get(&self, _provider: String, _key: String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, proto::WireError>> + Send + '_>> {
+            Box::pin(async { Ok(Value::Null) })
+        }
+        fn settings_set(&self, _provider: String, _key: String, _value: Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), proto::WireError>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn log(&self, _level: String, _message: String) {}
+        fn log_context(&self, level: String, message: String, context: Value) {
+            if let Some(record) = crate::server::core::plugin_host::logs::capture_for_test(&self.store, &level, &message, context) {
+                self.records.lock().unwrap().push(record);
+            }
+        }
+        fn notify(&self, _kind: String, _payload: Value) {}
+    }
+
+    #[tokio::test]
+    async fn wasm_tool_diagnostic_is_filtered_by_real_receiver() {
+        let (db, _guard) = crate::server::db::test_temp::TempDb::open("wasm-tool-diagnostic");
+        let store = crate::server::core::account_store::AccountStore::with_db(Some(db));
+        let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let callbacks = ReceiverCallbacks::new(store, records.clone());
+        let (mut context, _, _) = test_context_with_callbacks(Arc::new(callbacks));
+        context.invoke("log", json!({
+            "level": "info", "message": "Trae 工具流诊断", "context": {
+                "diagnostic": "trae_tool_protocol", "toolCalls": 1, "toolChunks": 3,
+                "toolIdSeen": true, "toolIndexSeen": true, "argumentBytes": 7,
+                "incompleteTools": 1, "terminalSeen": true,
+                "arguments": "must not persist", "authorization": "must not persist"
+            }
+        })).await.unwrap();
+        let records = records.lock().unwrap();
+        let value = records[0].data.clone().unwrap();
+        assert_eq!(value["diagnostic"], json!("trae_tool_protocol"));
+        assert_eq!(value["toolChunks"], json!(3));
+        assert_eq!(value["incompleteTools"], json!(1));
+        assert!(value.get("arguments").is_none());
+        assert!(value.get("authorization").is_none());
+    }
+
+    #[tokio::test]
+    async fn wasm_codearts_terminal_keeps_only_bounded_protocol_metadata() {
+        let (db, _guard) = crate::server::db::test_temp::TempDb::open("wasm-codearts-terminal");
+        let store = crate::server::core::account_store::AccountStore::with_db(Some(db));
+        let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let callbacks = ReceiverCallbacks::new(store, records.clone());
+        let (mut context, _, _) = test_context_with_callbacks(Arc::new(callbacks));
+        context.invoke("log", json!({
+            "level": "info", "message": "CodeArts 流式终止诊断", "context": {
+                "diagnostic": "codearts_stream_terminal", "httpStatus": 200,
+                "responseSeen": true, "answerSeen": true, "doneSeen": false, "finishSeen": true,
+                "readChunks": 5, "lastChunkAfterMs": 17, "maxChunkGapMs": 32,
+                "readError": "unexpected_eof", "httpVersion": "h1",
+                "server": "test", "via": "synthetic", "serverTiming": "origin;dur=5",
+                "authorization": "must not persist", "arguments": "must not persist"
+            }
+        })).await.unwrap();
+        let value = records.lock().unwrap()[0].data.clone().unwrap();
+        assert_eq!(value["diagnostic"], json!("codearts_stream_terminal"));
+        assert_eq!(value["readError"], json!("unexpected_eof"));
+        assert_eq!(value["httpVersion"], json!("h1"));
+        assert_eq!(value["readChunks"], json!(5));
+        assert_eq!(value["serverTiming"], json!("origin;dur=5"));
+        assert!(value.get("authorization").is_none());
+        assert!(value.get("arguments").is_none());
     }
 
     #[test]
@@ -275,6 +400,23 @@ mod tests {
         invocation.capture(&budget, None, &context, &limits, 0, None);
         invocation.finish(&Ok(Value::Null));
         assert!(invocation.state.lock().unwrap().snapshot.get("streamRead").is_none());
+    }
+
+    #[test]
+    fn stream_read_failure_keeps_monotonic_chunk_gap_and_eof_order() {
+        let mut progress = super::super::progress::Progress::default();
+        progress.http_open("connection", true);
+        progress.http_read("connection", &json!({"data": "aA==", "done": false}));
+        progress.http_read("connection", &json!({"done": true}));
+        assert!(progress.failure_snapshot().is_none(), "正常 EOF 不得生成失败诊断");
+        progress.http_open("another", true);
+        progress.http_read("another", &json!({"data": "aA==", "done": false}));
+        progress.http_read_error("another", "unexpected_eof", true);
+        let snapshot = progress.failure_snapshot().unwrap();
+        assert_eq!(snapshot["readChunks"], json!(2));
+        assert_eq!(snapshot["lastRead"], json!("unexpected_eof"));
+        assert!(snapshot["lastReadAfterMs"].as_u64().is_some());
+        assert!(snapshot["maxChunkGapMs"].as_u64().is_some());
     }
 
     #[test]
