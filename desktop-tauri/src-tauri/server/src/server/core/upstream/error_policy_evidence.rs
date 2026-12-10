@@ -292,10 +292,12 @@ pub(in crate::server::core::upstream) fn hard_stop(status: u16, code: &str, code
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::classified_error;
     use crate::server::config::error_policy::{
-        CooldownScope, DeclaredErrorPolicy, ErrorPolicySnapshot, ErrorRule, PluginErrorClassification,
+        CooldownScope, DeclaredErrorPolicy, ErrorAction, ErrorPolicySnapshot, ErrorRule, PluginErrorClassification,
+        PluginErrorRule, RuleSource,
     };
-    use crate::server::core::upstream::error_policy::decide_with_declared;
+    use crate::server::core::upstream::error_policy::{decide_with_declared, ErrorDecision};
     use serde_json::json;
 
     #[test]
@@ -527,5 +529,75 @@ mod tests {
         assert_eq!(decision.scope, CooldownScope::Model);
         assert!(!decision.retries(), "account_model_unavailable must not burn retries");
         assert!(decision.switches(), "account_model_unavailable should switch account in normal routing");
+    }
+
+    /// CodeArts 插件自己声明的默认规则（插件 SDK `error_rules.rs` 的「权限或能力受限（403 / 501）」）。
+    /// 插件的规则号到了宿主这边带 `plugin:<提供商>:` 前缀。
+    fn codearts_declares_the_unsupported_default() -> DeclaredErrorPolicy {
+        let rule: ErrorRule = serde_json::from_value(json!({
+            "id": "plugin:codearts:unsupported", "name": "权限或能力受限（403 / 501）", "kind": "unsupported",
+            "statuses": [403, 501], "code": "", "provider": "codearts", "enabled": true,
+            "action": "switch_provider", "cooldown": "deprioritize",
+            "fallbackSeconds": 1800, "exponential": true, "fallbackCapSeconds": 7200, "scope": "model"
+        })).unwrap();
+        DeclaredErrorPolicy {
+            rules: vec![PluginErrorRule { rule, plugin_rule_id: "unsupported".into(), reason: String::new() }],
+            classifications: Vec::new(),
+        }
+    }
+
+    /// 内容审核拒绝（上游码 81011）：插件给出的结构化码是 `codearts_upstream`，上游码只出现在文案里。
+    fn content_rejected_403() -> GatewayError {
+        let class = UpstreamErrorClass::Fatal {
+            status: 403,
+            message: "上游返回（InferHub.ModelArts.81011.403）：抱歉，我无法提供建议".into(),
+            upstream_code: None,
+        };
+        classified_error(&class, &json!({ "code": "codearts_upstream", "message": "抱歉，我无法提供建议" }))
+    }
+
+    /// 线上 2026-12-10 加的那条例外：CodeArts 的 403 直接返回错误、不冷却。
+    fn codearts_403_returns_error() -> ErrorRule {
+        serde_json::from_value(json!({
+            "id": "rule-codearts-403-return-20261210", "name": "CodeArts 403 直接返回不冷却",
+            "kind": "unsupported", "statuses": [403], "code": "", "provider": "codearts", "enabled": true,
+            "action": "return_error", "cooldown": "none",
+            "fallbackSeconds": 1800, "fallbackCapSeconds": 1800, "scope": "model"
+        })).unwrap()
+    }
+
+    /// 与转发层同一个入口：`for_error_with` 做的事，只是插件声明的规则由测试给（注册表里装不进假的插件）。
+    fn decide_codearts_403(snapshot: &ErrorPolicySnapshot) -> ErrorDecision {
+        let error = content_rejected_403();
+        decide_with_declared(snapshot, &codearts_declares_the_unsupported_default(), "codearts", "deepseek-v4.1-flash-1017",
+            &gateway_class(&error), u16::try_from(error.status_code).unwrap(), &detail(&error), false, false)
+    }
+
+    /// 没有运营者例外时，这次 403 落到插件声明的默认规则上：跳过提供商并降权。
+    /// 12-10 之前线上每次内容审核拒绝都把账号在该模型上降权 30 分钟，就是它
+    /// （线上请求明细的策略备注：来源=插件、类别=能力不支持、动作=跳过提供商、范围=该模型、降权）。
+    #[test]
+    fn a_codearts_403_falls_to_the_plugin_default_and_deprioritizes() {
+        let decision = decide_codearts_403(&ErrorPolicySnapshot::default());
+        assert_eq!(decision.rule_source, RuleSource::Plugin);
+        assert_eq!(decision.kind, ErrorKind::Unsupported);
+        assert_eq!(decision.action, ErrorAction::SwitchProvider);
+        assert_eq!(decision.scope, CooldownScope::Model);
+        assert!(decision.deprioritizes());
+    }
+
+    /// 加了运营者例外之后，同一次 403 由例外接管：直接返回错误，不换号、不降权、不冷却。
+    /// 这条钉的是线上那条例外赖以生效的前提——例外排在插件规则前面；上游若改了判定顺序，这里先红。
+    #[test]
+    fn an_operator_exception_beats_the_plugin_default_for_the_same_403() {
+        let mut snapshot = ErrorPolicySnapshot::default();
+        snapshot.settings.overrides.push(codearts_403_returns_error());
+        let decision = decide_codearts_403(&snapshot);
+        assert_eq!(decision.rule_source, RuleSource::Override);
+        assert_eq!(decision.action, ErrorAction::ReturnError);
+        assert!(!decision.hard_stop, "直接返回是规则自己的动作，不是硬停");
+        assert!(!decision.switches());
+        assert!(!decision.deprioritizes());
+        assert!(!decision.cooldown());
     }
 }
