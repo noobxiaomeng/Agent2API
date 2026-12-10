@@ -1424,4 +1424,6 @@ pub struct ResultGuardPatch {
     pub max_buffered_bytes: Option<i64>,
     pub max_concurrent: Option<i64>,
     pub recovery_token_budget: Option<i64>,
+    /// 首内容前换号的开关（`resultGuard.preContentRetry`，默认开）。
+    pub pre_content_retry: Option<bool>,
 }

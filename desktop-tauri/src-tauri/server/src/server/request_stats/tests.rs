@@ -33,6 +33,45 @@ fn entry(id: &str, ts: i64) -> NewRequestEntry {
     entry
 }
 
+/// 重试记录里的失败原文要走到落库那一步：空白收敛成 None，没原因的重试照旧整条丢弃。
+#[test]
+fn retry_errors_survive_storage_normalization() {
+    let mut entry = entry("retry-error", 1);
+    entry.status = 502;
+    entry.attempt_details = vec![AttemptDetail {
+        provider: "trae".into(),
+        account: "acct".into(),
+        account_id: String::new(),
+        candidate_id: String::new(),
+        member_id: String::new(),
+        model: "m".into(),
+        reasoning: String::new(),
+        reason: String::new(),
+        sticky_hit: false,
+        started_at: None,
+        response_at: None,
+        finished_at: None,
+        status: Some(502),
+        error: None,
+        retries: vec![
+            RetryEvent { reason: " 按统一错误规则在原账号重发 ".into(), status: Some(502), delay_ms: 0, error: Some(" Trae 请求超时 ".into()) },
+            RetryEvent { reason: "先重发，再换账号".into(), status: Some(502), delay_ms: 2000, error: Some("  ".into()) },
+            RetryEvent { reason: "  ".into(), status: None, delay_ms: 0, error: Some("没原因的重试整条丢".into()) },
+        ],
+        notice: None,
+        body_bytes: None,
+        error_policy: None,
+        parallel_batch: None,
+        parallel_outcome: None,
+    }];
+    let normalized = entry.normalize();
+    let retries = &normalized.attempt_details[0].retries;
+    assert_eq!(retries.len(), 2, "没原因的重试照旧丢");
+    assert_eq!(retries[0].reason, "按统一错误规则在原账号重发");
+    assert_eq!(retries[0].error.as_deref(), Some("Trae 请求超时"));
+    assert_eq!(retries[1].error, None, "空白收敛成 None");
+}
+
 fn ids(stats: &RequestStats, query: RequestQuery) -> Vec<String> {
     let page = stats.query_requests(&query);
     let rows = page["entries"].as_array().expect("请求记录应为数组");
@@ -662,6 +701,7 @@ fn list_query_supports_stream_event_filters_and_stable_summary() {
             reason: "rate limit".into(),
             status: Some(429),
             delay_ms: 500,
+            error: None,
         }],
         notice: None,
         body_bytes: None,

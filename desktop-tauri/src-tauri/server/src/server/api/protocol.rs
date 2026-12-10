@@ -445,17 +445,7 @@ async fn responses_endpoint_inner(
             // 只在终端：`error_response` 会把同一条 message 记进请求日志
             // （见 `api::chat` 同名分支的说明）。
             logging::console_line("[Model]", &format!("❌ {message}"));
-            let response = error_response(context, &error, |status, error| {
-                if let Some(response) = native_response::error_response(WireProtocol::Responses, status, error) { return response; }
-                let code = anthropic::responses_error_code(status);
-                let mut mapped = GatewayError::with_status(i32::from(status), error.message.clone())
-                    .with_code(code)
-                    .with_optional_reason(error.reason.clone());
-                if let Some(seconds) = error.retry_after_secs {
-                    mapped = mapped.with_retry_after_seconds(seconds);
-                }
-                mapped.payload_response()
-            });
+            let response = error_response(context, &error, responses_error_response);
             // 记账已完成（含手动终止的 408）：解除兜底并注销令牌
             guard.complete();
             response
@@ -704,6 +694,22 @@ pub(super) async fn collect_stream(
     true
 }
 
+/// Responses 入口的错误体：原生承载的原样透出，其余照着原错误拼一个 OpenAI 风格的
+/// （`code` 按状态码映射）。拼的时候对外文案一起带上：Trae / CodeArts 承载的请求
+/// 交给客户的是固定话，与另外三条入口同口径（见 `GatewayError::public_message`）。
+fn responses_error_response(status: u16, error: &GatewayError) -> Response {
+    if let Some(response) = native_response::error_response(WireProtocol::Responses, status, error) { return response; }
+    let code = anthropic::responses_error_code(status);
+    let mut mapped = GatewayError::with_status(i32::from(status), error.message.clone())
+        .with_code(code)
+        .with_optional_reason(error.reason.clone())
+        .with_optional_public_message(error.public_message.clone());
+    if let Some(seconds) = error.retry_after_secs {
+        mapped = mapped.with_retry_after_seconds(seconds);
+    }
+    mapped.payload_response()
+}
+
 /// Anthropic 形态的错误响应（`{type:"error", error:{type, message}}`）
 fn anthropic_error_response(error: &GatewayError) -> Response {
     anthropic_error_response_with_status(error.http_status().as_u16(), error)
@@ -713,7 +719,7 @@ fn anthropic_error_response_with_status(status: u16, error: &GatewayError) -> Re
     let kind = anthropic::error_kind_for_status(status);
     let mut detail = serde_json::Map::new();
     detail.insert("type".to_string(), json!(kind));
-    detail.insert("message".to_string(), json!(error.message));
+    detail.insert("message".to_string(), json!(error.public_message()));
     let retry_after = error.retry_after_secs.filter(|seconds| *seconds > 0);
     if let Some(reason) = &error.reason {
         detail.insert("reason".to_string(), json!(reason));
@@ -734,4 +740,60 @@ fn anthropic_error_response_with_status(status: u16, error: &GatewayError) -> Re
         }
     }
     response
+}
+
+#[cfg(test)]
+mod client_text_tests {
+    use super::*;
+
+    async fn body_of(response: Response) -> Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 16).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// Anthropic 入口：给客户看的是对外文案，不是报错原文。
+    #[tokio::test]
+    async fn the_anthropic_entry_shows_the_public_message() {
+        let mut error = GatewayError::with_status(403, "上游返回（InferHub.ModelArts.81011.403）：抱歉，我无法提供建议");
+        error.public_message = Some("上游拒绝了本次请求".into());
+        let response = anthropic_error_response_with_status(403, &error);
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = body_of(response).await;
+        assert_eq!(body["type"], json!("error"));
+        assert_eq!(body["error"]["message"], json!("上游拒绝了本次请求"));
+        assert_eq!(body["error"]["type"], json!(anthropic::error_kind_for_status(403)));
+    }
+
+    /// 没有对外文案的请求（别的提供商、网关自己的判定）一个字都不变。
+    #[tokio::test]
+    async fn the_anthropic_entry_keeps_its_text_without_a_public_message() {
+        let response = anthropic_error_response_with_status(404, &GatewayError::with_status(404, "模型不存在"));
+        assert_eq!(body_of(response).await["error"]["message"], json!("模型不存在"));
+    }
+
+    /// Responses 入口：与 Anthropic 入口同口径，给客户看的是对外文案。
+    #[tokio::test]
+    async fn the_responses_entry_shows_the_public_message() {
+        let mut error = GatewayError::with_status(403, "上游返回（InferHub.ModelArts.81011.403）：抱歉，我无法提供建议");
+        error.public_message = Some("上游拒绝了本次请求".into());
+        let response = responses_error_response(403, &error);
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = body_of(response).await;
+        assert_eq!(body["error"]["message"], json!("上游拒绝了本次请求"));
+        assert_eq!(body["error"]["code"], json!(anthropic::responses_error_code(403)));
+    }
+
+    /// 没有对外文案的请求一个字都不变，机器字段与响应头照旧。
+    #[tokio::test]
+    async fn the_responses_entry_keeps_its_text_and_machine_fields_without_a_public_message() {
+        let error = GatewayError::with_status(429, "账号均忙").with_reason("account_busy").with_retry_after_seconds(7);
+        let response = responses_error_response(429, &error);
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers().get(axum::http::header::RETRY_AFTER).and_then(|value| value.to_str().ok()), Some("7"));
+        let body = body_of(response).await;
+        assert_eq!(body["error"]["message"], json!("账号均忙"));
+        assert_eq!(body["error"]["code"], json!(anthropic::responses_error_code(429)));
+        assert_eq!(body["error"]["reason"], json!("account_busy"));
+        assert_eq!(body["error"]["retry_after"], json!(7));
+    }
 }

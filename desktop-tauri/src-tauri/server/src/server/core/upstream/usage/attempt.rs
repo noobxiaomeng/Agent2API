@@ -65,6 +65,10 @@ pub struct RetryEvent {
     pub status: Option<i64>,
     #[serde(rename = "delayMs", default)]
     pub delay_ms: u64,
+    /// 触发这次重试的失败原文摘要。只有原因（「按统一错误规则重发」）看不出是哪条报错触发的；
+    /// 没有可记的（例如凭证续期后的重试）就没有这一项。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 impl TelemetrySnapshot {
@@ -191,5 +195,39 @@ impl RequestTelemetry {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    /// 排障时要看的不是「按统一错误规则重发」，而是触发了这次重发的那句报错。
+    #[test]
+    fn a_retry_error_is_remembered_with_the_reason() {
+        let telemetry = RequestTelemetry::new();
+        telemetry.note_attempt_started("trae", "acct-1");
+        telemetry.note_attempt_retry_after("按统一错误规则在原账号重发", Some(502), 0, " Trae 请求超时 ");
+        telemetry.note_attempt_retry("登录凭证已刷新，在原账号重试一次", Some(401), 5);
+        let snapshot = telemetry.snapshot();
+        let retries = &snapshot.attempts_detail[0].retries;
+        assert_eq!(retries.len(), 2);
+        assert_eq!(retries[0].error.as_deref(), Some("Trae 请求超时"), "原文去首尾空白后留住");
+        assert_eq!(retries[0].reason, "按统一错误规则在原账号重发");
+        assert_eq!(retries[1].error, None, "凭证续期这种没有失败原文的重试不留空字段");
+        // 序列化形状：没有原文时不出这个键，老记录读回来也照常
+        assert!(!serde_json::to_string(&retries[1]).unwrap().contains("error"));
+        assert!(serde_json::to_string(&retries[0]).unwrap().contains("\"error\":\"Trae 请求超时\""));
+    }
+
+    #[test]
+    fn an_overlong_retry_error_is_cut_like_the_attempt_error() {
+        let telemetry = RequestTelemetry::new();
+        telemetry.note_attempt_started("codearts", "acct-1");
+        telemetry.note_attempt_retry_after("先重发，再换账号", Some(502), 2000, &"x".repeat(500));
+        let error = telemetry.snapshot().attempts_detail[0].retries[0].error.clone().unwrap();
+        // 与尝试明细的错误列同一个截断函数：按字符截到上限，再用省略号收尾
+        assert_eq!(error.chars().count(), MAX_ATTEMPT_ERROR_CHARS + 1);
+        assert!(error.ends_with('…'), "{error}");
     }
 }

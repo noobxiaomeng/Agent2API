@@ -49,6 +49,8 @@ fn capture(
         "model",
         "action",
         "callId",
+        // 这条诊断属于哪个请求（宿主写的，见 `wasm::services::diagnostic_context`）
+        "requestId",
         "summary",
         "outcome",
         "status",
@@ -150,4 +152,23 @@ fn capture(
         record.message,
         Some(Value::Object(data)),
     )
+}
+
+#[cfg(test)]
+mod request_id_tests {
+    use super::*;
+
+    /// 诊断行带得上请求号，查日志时才能直接对上请求记录里的那一条。
+    #[test]
+    fn the_log_store_keeps_the_request_id() {
+        let (db, _guard) = crate::server::db::test_temp::TempDb::open("logs-request-id");
+        let store = AccountStore::with_db(Some(db));
+        let record = capture_for_test(&store, "info", "诊断", json!({
+            "requestId": "req-1", "diagnostic": "trae_tool_protocol", "authorization": "must not persist",
+        })).expect("info 级别的诊断会落库");
+        let data = record.data.unwrap();
+        assert_eq!(data["requestId"], json!("req-1"));
+        assert_eq!(data["diagnostic"], json!("trae_tool_protocol"));
+        assert!(data.get("authorization").is_none(), "别的键还是不落库");
+    }
 }

@@ -45,7 +45,7 @@ pub fn gemini_error_response(error: &GatewayError) -> Response {
 }
 
 pub fn gemini_error_response_with_status(status: u16, error: &GatewayError) -> Response {
-    let body = gemini::error_body(status, &error.message);
+    let body = gemini::error_body(status, error.public_message());
     let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut response = json_response(body);
     *response.status_mut() = code;
@@ -640,5 +640,22 @@ fn hex_nibble(byte: u8) -> Option<u8> {
         b'a'..=b'f' => Some(byte - b'a' + 10),
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod client_text_tests {
+    use super::*;
+
+    /// Gemini 入口与另外两个入口同口径：有对外文案就给对外文案。
+    #[tokio::test]
+    async fn the_gemini_entry_shows_the_public_message() {
+        let mut error = GatewayError::with_status(502, "CodeArts 请求或响应读取失败；没有在本次调用内切换账号");
+        error.public_message = Some("上游服务暂时不可用，请稍后重试".into());
+        let response = gemini_error_response_with_status(502, &error);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 16).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["message"], json!("上游服务暂时不可用，请稍后重试"));
+        assert_eq!(body["error"]["code"], json!(502));
     }
 }

@@ -378,6 +378,25 @@ mod tests {
         assert!(value.get("arguments").is_none());
     }
 
+    /// 插件不能自己往诊断行里塞请求号：那会把一条诊断挂到别人的请求上。
+    /// 这里没有对话调用，所以就算白名单收这个键，也不该有值。
+    #[tokio::test]
+    async fn a_forged_request_id_never_reaches_the_log_store() {
+        let (db, _guard) = crate::server::db::test_temp::TempDb::open("wasm-forged-request-id");
+        let store = crate::server::core::account_store::AccountStore::with_db(Some(db));
+        let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let callbacks = ReceiverCallbacks::new(store, records.clone());
+        let (mut context, _, _) = test_context_with_callbacks(Arc::new(callbacks));
+        context.invoke("log", json!({
+            "level": "info", "message": "Trae 工具流诊断", "context": {
+                "diagnostic": "trae_tool_protocol", "requestId": "someone-elses-request", "toolCalls": 1
+            }
+        })).await.unwrap();
+        let data = records.lock().unwrap()[0].data.clone().unwrap();
+        assert_eq!(data["toolCalls"], json!(1));
+        assert!(data.get("requestId").is_none(), "没有对话调用就没有请求号，插件带来的不算：{data}");
+    }
+
     #[test]
     fn finish_publishes_stream_read_only_for_failed_invocation() {
         let (mut context, budget, limits) = test_context();

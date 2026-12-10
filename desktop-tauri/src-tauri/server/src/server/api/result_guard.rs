@@ -29,6 +29,7 @@ pub fn patch_from(object: &Map<String, Value>) -> Result<ResultGuardPatch, Strin
             "maxBufferedBytes" => patch.max_buffered_bytes = Some(integer(value, "maxBufferedBytes", 1024 * 1024, 256 * 1024 * 1024)?),
             "maxConcurrent" => patch.max_concurrent = Some(integer(value, "maxConcurrent", 1, 4)?),
             "recoveryTokenBudget" => patch.recovery_token_budget = Some(integer(value, "recoveryTokenBudget", 0, 100_000_000)?),
+            "preContentRetry" => patch.pre_content_retry = Some(value.as_bool().ok_or("preContentRetry 必须是布尔值")?),
             _ => return Err(format!("resultGuard 不支持字段 {key}")),
         }
     }
@@ -65,6 +66,18 @@ pub fn token_budget(raw: &Map<String, Value>) -> i64 {
         .filter(|value| (0..=100_000_000).contains(value)).unwrap_or(1_000_000)
 }
 
+/// 首内容前换号的开关（`resultGuard.preContentRetry`）。
+///
+/// 与整轮缓冲的 `enabled` 互不相干：缓冲会牺牲流式，所以默认关；首内容前换号只在上游
+/// 一个字都没给、客户端也一个字没收的情况下才多试一次，默认开。两者共用 `maxConcurrent`
+/// 这一把并发闸。
+pub fn pre_content_retry(raw: &Map<String, Value>) -> bool {
+    raw.get(KEY_RESULT_GUARD).and_then(Value::as_object)
+        .and_then(|fields| fields.get("preContentRetry")).and_then(Value::as_bool)
+        // 没配、或者写坏了（不是布尔值）都按「开」处理——与读侧全线「类型不符 = 没配」同一口径
+        .unwrap_or(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,5 +96,24 @@ mod tests {
         assert_eq!(buffered_bytes(&raw), 2 * 1024 * 1024);
         assert_eq!(max_concurrent(&raw), 2);
         assert_eq!(token_budget(&raw), 5000);
+    }
+
+    #[test]
+    fn pre_content_retry_defaults_on_and_is_independent_of_buffering() {
+        // 默认开：老大明确要的行为（没出字就失败时，换号再来一次）
+        assert!(pre_content_retry(&Map::new()));
+        let off = serde_json::from_value(json!({"resultGuard":{"preContentRetry":false}})).unwrap();
+        assert!(!pre_content_retry(&off));
+        // 整轮缓冲关着，不影响首内容前换号；两家各管各的开关
+        let buffered_off = serde_json::from_value(json!({"resultGuard":{"enabled":false}})).unwrap();
+        assert!(pre_content_retry(&buffered_off));
+        assert!(!enabled(&buffered_off));
+        // 写坏的值按「没配」处理，不是「关」
+        let junk = serde_json::from_value(json!({"resultGuard":{"preContentRetry":"off"}})).unwrap();
+        assert!(pre_content_retry(&junk));
+        // PUT 的形状：只带这一项时，补丁里也只有这一项
+        assert!(patch_from(&serde_json::from_value(json!({"resultGuard":{"preContentRetry":"no"}})).unwrap()).is_err());
+        let patch = patch_from(&serde_json::from_value(json!({"resultGuard":{"preContentRetry":false}})).unwrap()).unwrap();
+        assert_eq!(patch, ResultGuardPatch { pre_content_retry: Some(false), ..Default::default() });
     }
 }

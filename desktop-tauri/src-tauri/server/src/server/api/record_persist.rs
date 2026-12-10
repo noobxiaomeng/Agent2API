@@ -25,6 +25,7 @@ pub(super) fn stored_attempt_details(list: &[usage::AttemptDetail]) -> Vec<Attem
                 reason: retry.reason.clone(),
                 status: retry.status,
                 delay_ms: retry.delay_ms,
+                error: retry.error.clone(),
             }).collect(),
             notice: item.notice.clone(),
             body_bytes: item.body_bytes,
@@ -187,4 +188,19 @@ fn persist(context: &RecordContext, fallback_error: Option<String>) {
             snapshot.cache_read_tokens,
         ),
     );
+}
+
+#[cfg(test)]
+mod retry_error_tests {
+    use super::*;
+
+    /// 采集侧记住了触发重试的报错，落库时也要跟着走完整条链路。
+    #[test]
+    fn a_retry_error_reaches_the_stored_record() {
+        let telemetry = usage::RequestTelemetry::new();
+        telemetry.note_attempt_started("trae", "acct-1");
+        telemetry.note_attempt_retry_after("按统一错误规则在原账号重发", Some(502), 0, "Trae 请求超时");
+        let stored = stored_attempt_details(&telemetry.snapshot().attempts_detail);
+        assert_eq!(stored[0].retries[0].error.as_deref(), Some("Trae 请求超时"));
+    }
 }

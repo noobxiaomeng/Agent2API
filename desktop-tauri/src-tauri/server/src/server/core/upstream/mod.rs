@@ -65,11 +65,13 @@ pub mod native;
 mod native_payload;
 mod payload;
 mod parallel_exec;
+mod pre_content;
 mod parallel_loop;
 mod provider_loop;
 mod result_guard;
 mod plugin_forward;
 pub(crate) mod replay_guard;
+pub(in crate::server::core) mod client_errors;
 pub(crate) mod retry_after;
 mod rotate;
 mod route_state;
@@ -709,13 +711,54 @@ impl UpstreamService {
             ignore_model_gate: request.ignore_model_gate,
             proxy_override: proxy_override.as_ref(),
         };
-        let outcome = vision_compat::forward(self, context, &mut slot, &mut connections).await?;
+        let outcome = match vision_compat::forward(self, context, &mut slot, &mut connections).await {
+            Ok(outcome) => outcome,
+            // 响应头都没发就失败了：客户端什么都还没收到，可以在另一个账号上再来一次
+            Err(error) => match pre_content::retry_error(self, pre_content::Original {
+                body: &request.body,
+                stream: request.stream,
+                client_headers: &request.client_headers,
+                telemetry: &request.telemetry,
+                allowed_providers: &request.allowed_providers,
+                pinned: pinned_account.is_some(),
+                // 补救成功后会接着往下走到下面的流出口，那里还要用原值，所以这里只借一份副本
+                proxy_override: proxy_override.clone(),
+            }, error).await {
+                Ok(outcome) => outcome,
+                // 没换号或换了也没成：交回原来的错误。由 Trae / CodeArts 承载的请求，
+                // 交给客户的那一句换成固定话，原文留在 `message` 里照旧进记录
+                Err(mut error) => {
+                    client_errors::redact(&request.telemetry, &mut error);
+                    return Err(error);
+                }
+            },
+        };
         let outcome = match outcome {
             ForwardOutcome::Stream { status, stream } if result_guard::eligible(&request.telemetry, request.stream) => {
                 ForwardOutcome::Stream { status, stream: result_guard::Guard::new(self.clone(), request.body.clone(), request.client_headers.clone(), request.telemetry.clone(), request.allowed_providers.clone()).stream(stream) }
             }
+            // 流已经交给客户端、但只发过 keepalive 注释的：先包一层，万一它在出字之前就断了，
+            // 还能丢掉扣住的失败帧、在另一个账号上重来（见 `pre_content::splice`）
+            ForwardOutcome::Stream { status, stream } if pre_content::wraps(&request.telemetry) => {
+                let lever = pre_content::lever();
+                if !lever.enabled {
+                    ForwardOutcome::Stream { status, stream }
+                } else {
+                    let stash = pre_content::Stash {
+                        body: request.body.clone(),
+                        stream: request.stream,
+                        client_headers: request.client_headers.clone(),
+                        telemetry: request.telemetry.clone(),
+                        allowed_providers: request.allowed_providers.clone(),
+                        proxy_override,
+                    };
+                    ForwardOutcome::Stream { status, stream: pre_content::splice(stream, stash, lever, pre_content::branch(self.clone())) }
+                }
+            }
             other => other,
         };
+        // Trae / CodeArts 自己写的流内错误帧：也在这一个出口换成固定话（见 `client_errors`）
+        let outcome = client_errors::redact_outcome(outcome, &request.telemetry);
         let outcome = if let Some(resumed) = resumed_vision {
             vision_compat::rewrite(outcome, &resumed.requested, self, request.telemetry.clone())
         } else { outcome };
@@ -1103,12 +1146,9 @@ impl Stream for ForwardStream {
                     // 旁路记账：断流原因要进请求日志（客户端此时已收到部分内容，
                     // HTTP 状态早就是 200，只有这里能解释「为什么这条是失败的」）
                     self.telemetry.note_error(&message);
-                    self.pending.push_back(self::sse::sse_frame(&json!({
-                        "error": {
-                            "message": message,
-                            "type": "proxy_error",
-                        }
-                    })));
+                    // 交给客户的这一句可能被换成固定话（见 `client_errors`）；原文已由上面那行进记录
+                    let frame = client_errors::stream_error_frame(&self.telemetry, &message);
+                    self.pending.push_back(frame);
                     self.pending.push_back(Bytes::from_static(b"data: [DONE]\n\n"));
                 }
             }
@@ -1258,6 +1298,40 @@ mod tests {
         );
         assert!(!output.contains("after"), "超限之后的内容不该再下发");
         assert!(output.ends_with("data: [DONE]\n\n"), "错误帧之后以 [DONE] 收尾");
+    }
+
+    /// 流中途断掉的错误帧：Trae / CodeArts 承载的请求只给固定话，原文留在遥测里
+    /// （请求记录的「错误」列靠它解释这条为什么失败）；别的家一个字不变。
+    #[tokio::test]
+    async fn a_break_inside_the_stream_is_redacted_for_trae_and_codearts() {
+        let raw = "Trae 工具参数在完成前被截断，未提交不完整调用";
+        for (provider, expected) in [
+            ("trae", client_errors::STREAM_BREAK),
+            ("codearts", client_errors::STREAM_BREAK),
+            ("qwenwork", "上游流式传输中断: Trae 工具参数在完成前被截断，未提交不完整调用"),
+        ] {
+            let telemetry = Arc::new(usage::RequestTelemetry::new());
+            telemetry.note_attempt(Some("acct-1"), "acct-1", provider);
+            let upstream = futures::stream::iter(vec![
+                Ok::<_, std::io::Error>(Bytes::from_static(b": keepalive\n\n")),
+                Err(std::io::Error::other(raw)),
+            ]);
+            let stream = ForwardStream::from_translated(
+                Box::pin(upstream),
+                None,
+                ConnectionGuard::new(Connections::new()),
+                telemetry.clone(),
+                FramePolicy::default(),
+            );
+            let output = drain(stream).await;
+            let frame = output.lines().find(|line| line.starts_with("data: {\"error\"")).expect("断流后要有错误帧");
+            let message = &serde_json::from_str::<Value>(&frame["data: ".len()..]).unwrap()["error"]["message"];
+            assert_eq!(message, &json!(expected), "{provider}");
+            assert!(
+                telemetry.snapshot().error.as_deref().is_some_and(|error| error.contains(raw)),
+                "{provider}：原文要留在遥测里"
+            );
+        }
     }
 
     #[tokio::test]

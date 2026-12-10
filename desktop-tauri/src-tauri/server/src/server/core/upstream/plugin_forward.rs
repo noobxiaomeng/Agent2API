@@ -104,7 +104,7 @@ pub(super) async fn forward(
             error_policy::note(telemetry, &decision, Some("重发次数或累计等待已用尽，不缩短上游恢复时间"));
             return Err(error);
         }
-        telemetry.note_attempt_retry(&reason, Some(i64::from(status)), delay);
+        telemetry.note_attempt_retry_after(&reason, Some(i64::from(status)), delay, &error.message);
         if let Some(cancel) = telemetry.cancel_token() {
             tokio::select! {
                 biased;

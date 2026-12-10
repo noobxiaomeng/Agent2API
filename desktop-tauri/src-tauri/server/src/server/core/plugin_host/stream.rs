@@ -442,12 +442,9 @@ impl RpcStream {
             // 插件自己已经收尾过了：再写一条会让客户端收到两个终止信号
             return;
         }
-        self.pending.push_back(crate::server::core::upstream::sse::sse_frame(&json!({
-            "error": {
-                "message": message,
-                "type": "proxy_error",
-            }
-        })));
+        // 交给客户的这一句可能被换成固定话（见 `upstream::client_errors`）；原文已由上面那行进记录
+        let frame = crate::server::core::upstream::client_errors::stream_error_frame(&self.telemetry, message);
+        self.pending.push_back(frame);
         if self.failure.is_none() {
             self.pending.push_back(Bytes::from_static(b"data: [DONE]\n\n"));
         }

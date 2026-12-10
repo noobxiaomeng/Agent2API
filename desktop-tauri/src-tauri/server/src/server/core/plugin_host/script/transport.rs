@@ -296,7 +296,17 @@ mod read_failure_tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            use tokio::io::AsyncWriteExt;
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            // 先把请求读完再关：带着没读的数据关闭，内核发的是 RST 而不是 FIN，客户端读到的
+            // 是 connection_reset。这条用例要验的是「正文没传完就断」归成 unexpected_eof，
+            // 不该取决于请求和关闭谁先到（全量跑时一半一半）。
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while !request.ends_with(b"\r\n\r\n") {
+                let read = socket.read(&mut buffer).await.unwrap();
+                assert!(read > 0, "客户端在发完请求前就断了");
+                request.extend_from_slice(&buffer[..read]);
+            }
             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial").await.unwrap();
             drop(socket);
         });

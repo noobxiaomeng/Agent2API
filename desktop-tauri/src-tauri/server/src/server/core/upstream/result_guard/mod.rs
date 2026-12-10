@@ -79,13 +79,13 @@ impl Guard {
         if self.telemetry.is_cancelled() || sender.is_closed() { return; }
         if settings.token_budget <= 0 {
             self.telemetry.note_recovery_skip("token_budget");
-            send_failure(&sender, "结果保障补救预算为零，未重发上游").await;
+            send_failure(&sender, "结果保障补救预算为零，未重发上游", "result_guard_token_budget").await;
             return;
         }
         drop(first);
         if !self.telemetry.replay_guard().blocked() {
             self.telemetry.note_recovery_skip("old_call_not_closed");
-            send_failure(&sender, "结果保障旧调用尚未关闭，未重发上游").await;
+            send_failure(&sender, "结果保障旧调用尚未关闭，未重发上游", "result_guard_old_call_active").await;
             return;
         }
         let recovery = self.telemetry.recovery_branch();
@@ -96,14 +96,14 @@ impl Guard {
         };
         let Some(permit) = recovery_slots(settings.max_concurrent).try_acquire_owned().ok() else {
             self.telemetry.note_recovery_skip("capacity");
-            send_failure(&sender, "结果保障当前补救容量已满，未重发上游").await;
+            send_failure(&sender, "结果保障当前补救容量已满，未重发上游", "result_guard_capacity").await;
             return;
         };
         let next = match self.service.forward_recovery(request).await {
             Ok(ForwardOutcome::Stream { stream, .. }) => stream,
             _ => {
                 self.telemetry.merge_recovery(&recovery, "open_failed", 1);
-                send_failure(&sender, "结果保障补救未能开启新的完整上游结果").await;
+                send_failure(&sender, "结果保障补救未能开启新的完整上游结果", "result_guard_open_failed").await;
                 return;
             }
         };
@@ -115,7 +115,7 @@ impl Guard {
             }
             Ok(_) => {
                 self.telemetry.merge_recovery(&recovery, "incomplete_or_budget_exhausted", 1);
-                send_failure(&sender, "结果保障补救结果不完整或超过补救预算，未交付半截结果").await;
+                send_failure(&sender, "结果保障补救结果不完整或超过补救预算，未交付半截结果", "result_guard_incomplete").await;
             }
             Err(()) => self.telemetry.merge_recovery(&recovery, "cancelled_or_overflow", 1),
         }
@@ -152,7 +152,7 @@ async fn collect(mut stream: super::Downstream, limit: usize, sender: &mpsc::Sen
                         bytes = bytes.saturating_add(frame.len());
                         if bytes > limit {
                             drop(stream);
-                            send_failure(sender, "结果保障缓冲超过上限，已取消本次上游读取").await;
+                            send_failure(sender, "结果保障缓冲超过上限，已取消本次上游读取", "result_guard_buffer_overflow").await;
                             return Err(());
                         }
                         let text = String::from_utf8_lossy(&frame);
@@ -183,12 +183,18 @@ async fn send_all(sender: &mpsc::Sender<Result<Bytes, std::io::Error>>, frames: 
     }
 }
 
-async fn send_failure(sender: &mpsc::Sender<Result<Bytes, std::io::Error>>, message: &str) {
-    let _ = sender.send(Ok(super::sse::sse_frame(&serde_json::json!({"error":{"message":message,"type":"proxy_error"}})))).await;
+/// 结果保障没能交付时的收尾。这一帧出现在 HTTP 200 的流里，下游不靠它换路：
+/// 客户只看到固定话和一个机器码；原因原文进终端，也早已记在遥测的 `resultGuard` 里。
+async fn send_failure(sender: &mpsc::Sender<Result<Bytes, std::io::Error>>, reason: &str, code: &str) {
+    crate::server::logging::console_line("[ResultGuard]", reason);
+    let _ = sender.send(Ok(super::sse::sse_frame(&json!({
+        "error": { "message": super::client_errors::STREAM_BREAK, "type": "proxy_error", "code": code }
+    })))).await;
     let _ = sender.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
 }
 
-fn recovery_slots(limit: usize) -> Arc<Semaphore> {
+/// 补救的并发闸（按上限缓存；首内容前换号与结果保障共用，两家合计不超过 `limit`）。
+pub(super) fn recovery_slots(limit: usize) -> Arc<Semaphore> {
     static SLOTS: Mutex<Option<(usize, Arc<Semaphore>)>> = Mutex::new(None);
     let mut slots = SLOTS.lock().unwrap_or_else(|error| error.into_inner());
     if slots.as_ref().is_none_or(|(configured, _)| *configured != limit) {
@@ -256,6 +262,9 @@ mod tests {
         let bytes = output.concat();
         let text = String::from_utf8_lossy(&bytes);
         assert!(!text.contains("partial"), "缓冲失败不得泄露半截模型正文");
-        assert!(text.contains("缓冲超过上限"));
+        // 结果保障只对 CodeArts 生效：它的失败帧同样不带内部用词，原因改用机器码留给运维
+        assert!(text.contains("上游回答中断，本次回答可能不完整，请重试"), "给客户看的是固定话：{text}");
+        assert!(text.contains("result_guard_buffer_overflow"), "原因以机器码出现：{text}");
+        assert!(!text.contains("缓冲超过上限"), "内部用词不进失败帧");
     }
 }

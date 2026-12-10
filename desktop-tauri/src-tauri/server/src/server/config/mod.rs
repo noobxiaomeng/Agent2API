@@ -1166,6 +1166,7 @@ pub fn set_result_guard_patch(patch: ResultGuardPatch) -> bool {
         if let Some(value) = patch.max_buffered_bytes { fields.insert("maxBufferedBytes".into(), json!(value)); }
         if let Some(value) = patch.max_concurrent { fields.insert("maxConcurrent".into(), json!(value)); }
         if let Some(value) = patch.recovery_token_budget { fields.insert("recoveryTokenBudget".into(), json!(value)); }
+        if let Some(value) = patch.pre_content_retry { fields.insert("preContentRetry".into(), json!(value)); }
     })
 }
 
@@ -2960,6 +2961,40 @@ mod auto_continue_tests {
                 let _ = set_auto_continue_patch(AutoContinuePatch {
                     enabled: Some(false),
                     max_rounds: Some(DEFAULT_AUTO_CONTINUE_MAX_ROUNDS),
+                });
+            },
+        );
+    }
+
+    /// 结果保障的补丁：`preContentRetry` 要和兄弟项一样落到底稿（否则写盘写不出它），
+    /// 且**只动自己那一项**——关掉首内容前换号，不许顺手把缓冲开关或并发闸改掉。
+    #[test]
+    fn the_result_guard_patch_writes_pre_content_retry_without_touching_siblings() {
+        crate::test_support::isolated(
+            concat!(module_path!(), "::the_result_guard_patch_writes_pre_content_retry_without_touching_siblings"),
+            || {
+                let _guard = hold_config();
+                init(None);
+                // 返回值只由「落库成不成功」决定（测试进程里没有库），所以不断言它，只看底稿
+                let _ = set_result_guard_patch(ResultGuardPatch {
+                    enabled: Some(true),
+                    max_concurrent: Some(2),
+                    ..Default::default()
+                });
+                let _ = set_result_guard_patch(ResultGuardPatch {
+                    pre_content_retry: Some(false),
+                    ..Default::default()
+                });
+                let snapshot = current();
+                assert_eq!(snapshot.raw()[KEY_RESULT_GUARD]["preContentRetry"], json!(false), "底稿里要落成一个 JSON 布尔");
+                assert_eq!(snapshot.raw()[KEY_RESULT_GUARD]["enabled"], json!(true), "只动一项");
+                assert_eq!(snapshot.raw()[KEY_RESULT_GUARD]["maxConcurrent"], json!(2), "只动一项");
+                // 复位：别把「缓冲开着」留给后面的用例
+                let _ = set_result_guard_patch(ResultGuardPatch {
+                    enabled: Some(false),
+                    max_concurrent: Some(RESULT_GUARD_DEFAULT_CONCURRENT),
+                    pre_content_retry: Some(true),
+                    ..Default::default()
                 });
             },
         );

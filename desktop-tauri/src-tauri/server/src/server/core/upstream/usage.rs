@@ -76,6 +76,22 @@ pub struct UsageTokens {
     pub credit: Option<f64>,
 }
 
+impl UsageTokens {
+    /// 逐项相加。积分读数两边都有才相加，只有一边有就取那一边（`None` = 这家没上报）。
+    fn plus(self, other: Self) -> Self {
+        Self {
+            prompt: self.prompt.saturating_add(other.prompt),
+            completion: self.completion.saturating_add(other.completion),
+            total: self.total.saturating_add(other.total),
+            cache_read: self.cache_read.saturating_add(other.cache_read),
+            cache_creation: self.cache_creation.saturating_add(other.cache_creation),
+            cache_creation_1h: self.cache_creation_1h.saturating_add(other.cache_creation_1h),
+            reasoning: self.reasoning.saturating_add(other.reasoning),
+            credit: match (self.credit, other.credit) { (Some(a), Some(b)) => Some(a + b), (a, b) => a.or(b) },
+        }
+    }
+}
+
 /// 「积分消耗」的别名表（顺序即优先序）。
 ///
 /// WorkBuddy 的 `usage.credit` 是已实测的一手形态；其余是兼容实现常见的
@@ -592,6 +608,22 @@ struct LiveWrite {
     stamp: LiveStamp,
 }
 
+impl TelemetrySnapshot {
+    /// 当前记着的用量（`RequestTelemetry::report_usage` 写的就是这一组字段）。
+    fn recorded_usage(&self) -> UsageTokens {
+        UsageTokens {
+            prompt: self.prompt_tokens,
+            completion: self.completion_tokens,
+            total: self.total_tokens,
+            cache_read: self.cache_read_tokens,
+            cache_creation: self.cache_creation_tokens,
+            cache_creation_1h: self.cache_creation_1h_tokens,
+            reasoning: self.reasoning_tokens,
+            credit: self.credit,
+        }
+    }
+}
+
 /// usage 上报槽：转发链路往里写，记账点在收尾时读。
 ///
 /// 为什么用共享槽位而不是把数据一路 return 出来：流式转发的收尾发生在
@@ -630,6 +662,13 @@ pub struct RequestTelemetry {
     mirror: Mutex<Option<Arc<RequestTelemetry>>>,
     /// 选路准入阶段发生的本地排队等待提示（下一次 `note_attempt_started` 时自动写入该次尝试的 notice）。
     pending_queue_notice: Mutex<Option<String>>,
+    /// 补救分支并账成功时留下的用量底数：到那时为止主请求已经记下的用量。
+    ///
+    /// 出口还有一层用量归一（`usage_normalize`），它把最终交给客户端的那份用量**覆盖式**
+    /// 上报给主请求，会把并账加进去的那部分抹掉（实测：并账后 39，走出出口只剩 25）。
+    /// 所以并账成功时把当时的用量挪到这里，之后的上报一律在它上面累加。
+    /// 只在并账成功时设：补救没成时第一次的帧原样交回，出口照它们再报一遍，有底数就会翻倍。
+    carried: Mutex<Option<UsageTokens>>,
 }
 
 impl Default for RequestTelemetry {
@@ -661,6 +700,7 @@ impl RequestTelemetry {
             cancel: Mutex::new(None),
             mirror: Mutex::new(None),
             pending_queue_notice: Mutex::new(None),
+            carried: Mutex::new(None),
         }
     }
 
@@ -710,14 +750,32 @@ impl RequestTelemetry {
     }
 
     pub(crate) fn note_recovery_skip(&self, reason: &str) {
-        let mut guard = self.lock();
+        Self::note_branch(&mut self.lock(), "resultGuard", json!({"recoveryAttempts": 0, "outcome": "skipped", "reason": reason}));
+    }
+
+    /// 首内容前换号没做成（开关关着、并发闸已满）：留一条 `skipped`，上线后据此看命中率。
+    pub(crate) fn note_pre_content_skip(&self, reason: &str) {
+        Self::note_branch(&mut self.lock(), "preContentRetry", json!({"recoveryAttempts": 0, "outcome": "skipped", "reason": reason}));
+    }
+
+    pub(crate) fn merge_recovery(&self, recovery: &Arc<Self>, outcome: &str, attempts: u64) {
+        self.merge_branch(recovery, outcome, attempts, "resultGuard");
+    }
+
+    /// 首内容前换号的结论：次数、用量并回原请求，记在 `preContentRetry` 下（与结果保障分开统计）。
+    pub(crate) fn merge_pre_content(&self, recovery: &Arc<Self>, outcome: &str, attempts: u64) {
+        self.merge_branch(recovery, outcome, attempts, "preContentRetry");
+    }
+
+    /// 把一条补救分支的结论写进选路快照；`label` 区分是哪一种补救。
+    fn note_branch(guard: &mut TelemetrySnapshot, label: &str, note: Value) {
         let mut route = guard.route.take().unwrap_or_else(|| json!({}));
-        route["resultGuard"] = json!({"recoveryAttempts": 0, "outcome": "skipped", "reason": reason});
+        route[label] = note;
         guard.route = Some(route);
         guard.route_revision = guard.route_revision.wrapping_add(1);
     }
 
-    pub(crate) fn merge_recovery(&self, recovery: &Arc<Self>, outcome: &str, attempts: u64) {
+    fn merge_branch(&self, recovery: &Arc<Self>, outcome: &str, attempts: u64, label: &str) {
         let recovered = recovery.snapshot();
         let mut guard = self.lock();
         guard.attempts += recovered.attempts;
@@ -725,6 +783,8 @@ impl RequestTelemetry {
         details.extend(recovered.attempts_detail.iter().cloned());
         guard.attempts_detail = details.into_iter().take(24).collect();
         if outcome == "success" {
+            // 出口的上报会接着来：让它在这份底数上累加，而不是把下面加进去的抹掉（见 `carried`）
+            *self.carried.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(guard.recorded_usage());
             guard.provider = recovered.provider;
             guard.account_id = recovered.account_id;
             guard.account_name = recovered.account_name;
@@ -741,11 +801,8 @@ impl RequestTelemetry {
             guard.credit = match (guard.credit, recovered.credit) { (Some(a), Some(b)) => Some(a + b), (a, b) => a.or(b) };
             guard.error = None;
         }
-        let mut route = guard.route.take().unwrap_or_else(|| json!({}));
-        route["resultGuard"] = json!({"recoveryAttempts": attempts, "outcome": outcome,
-            "recoveryTokens": recovered.total_tokens, "recoveryCredit": recovered.credit});
-        guard.route = Some(route);
-        guard.route_revision = guard.route_revision.wrapping_add(1);
+        Self::note_branch(&mut guard, label, json!({"recoveryAttempts": attempts, "outcome": outcome,
+            "recoveryTokens": recovered.total_tokens, "recoveryCredit": recovered.credit}));
     }
 
     fn mirror_target(&self) -> Option<Arc<RequestTelemetry>> {
@@ -1125,11 +1182,20 @@ impl RequestTelemetry {
     /// 空 `reason` 直接丢弃：明细里出现一条「重试了，但不知道为什么」，
     /// 对排障没有任何价值，还会让弹层多一行噪音。
     pub fn note_attempt_retry(&self, reason: &str, status: Option<i64>, delay_ms: u64) {
+        self.note_attempt_retry_after(reason, status, delay_ms, "");
+    }
+
+    /// 同 [`Self::note_attempt_retry`]，并记下触发这次重试的失败原文摘要。
+    ///
+    /// 只有原因（「按统一错误规则在原账号重发」）看不出是哪条报错触发的，排障要的就是那句原文。
+    /// 空串不留这一项，理由同 `reason`。
+    pub fn note_attempt_retry_after(&self, reason: &str, status: Option<i64>, delay_ms: u64, error: &str) {
         let debug = self.capture().is_some();
         let reason = reason.trim();
         if reason.is_empty() {
             return;
         }
+        let error = error.trim();
         let mut guard = self.lock();
         let Some(last) = guard.current_attempt_mut() else {
             return;
@@ -1138,6 +1204,8 @@ impl RequestTelemetry {
             reason: if debug { reason.to_string() } else { truncate_chars(reason, MAX_ATTEMPT_RETRY_REASON_CHARS) },
             status,
             delay_ms,
+            error: (!error.is_empty())
+                .then(|| if debug { error.to_string() } else { truncate_chars(error, MAX_ATTEMPT_ERROR_CHARS) }),
         });
         // 阶段：同账号的退避重发 —— 接下来是睡一段时间再发，这段等待就是「重试中」
         // （下一轮 `note_attempt_started` 会把它推回「等待响应」）
@@ -1182,6 +1250,7 @@ impl RequestTelemetry {
             reason: if debug { label } else { truncate_chars(&label, MAX_ATTEMPT_RETRY_REASON_CHARS) },
             status,
             delay_ms,
+            error: None,
         });
         self.enter_phase(&mut guard, LogPhase::Queued);
         self.flush_live(&guard);
@@ -1362,12 +1431,16 @@ impl RequestTelemetry {
 
     /// 上报一次 usage（覆盖式，最后一次为准；字段名兼容见 `extract_usage`）。
     ///
+    /// 并账成功过的请求例外：在底数上累加（见 `carried`）。
+    ///
     /// **不做在途回写**：进行中行在前端不显示用量（`usageCell` 对进行中的行给空），
     /// 而 usage 通常只在上游最后一个 chunk 才出现 —— 收尾记账紧接着就会写它。
     pub fn report_usage(&self, usage: &Value) {
         let Some(tokens) = extract_usage(usage) else {
             return;
         };
+        // 底数先取出来、放掉锁，再去锁统计字段：两把锁不嵌套（并账那边是先锁统计字段、再写底数）
+        let tokens = self.carried.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).map_or(tokens, |carried| carried.plus(tokens));
         let mut guard = self.lock();
         guard.prompt_tokens = tokens.prompt;
         guard.completion_tokens = tokens.completion;
@@ -1833,5 +1906,43 @@ mod request_ids {
         // 胜出分支后续更新也会镜像回主遥测
         branch.note_upstream_request_id(&headers(&[("cf-ray", "ray-2")]));
         assert_eq!(main.snapshot().upstream_request_id, "cf-ray: ray-2");
+    }
+}
+
+#[cfg(test)]
+mod carried_usage {
+    //! 并账之后主请求怎么对待用量上报（结果保障与首内容前换号共用 `merge_branch`）。
+
+    use super::*;
+
+    fn usage(prompt: i64, completion: i64, credit: i64) -> Value {
+        serde_json::json!({"prompt_tokens": prompt, "completion_tokens": completion, "credit": credit})
+    }
+
+    /// 并账成功之后，出口的用量上报在底数上累加：失败那一次用掉的不被抹掉。
+    #[test]
+    fn a_usage_report_after_a_successful_merge_adds_to_what_was_there() {
+        let request = RequestTelemetry::new();
+        request.report_usage(&usage(11, 3, 2));
+        let branch = request.recovery_branch();
+        branch.report_usage(&usage(20, 5, 3));
+        request.merge_recovery(&branch, "success", 1);
+        request.report_usage(&usage(20, 5, 3));
+        let snapshot = request.snapshot();
+        assert_eq!((snapshot.prompt_tokens, snapshot.completion_tokens, snapshot.total_tokens), (31, 8, 39));
+        assert_eq!(snapshot.credit, Some(5.0), "积分读数同样累加");
+    }
+
+    /// 没并账成功：上报照旧是覆盖——补救没成时第一次的帧原样交回，不会算两遍。
+    #[test]
+    fn a_usage_report_after_a_failed_merge_still_overwrites() {
+        let request = RequestTelemetry::new();
+        request.report_usage(&usage(11, 3, 2));
+        let branch = request.recovery_branch();
+        request.merge_recovery(&branch, "failed", 1);
+        request.report_usage(&usage(11, 3, 2));
+        let snapshot = request.snapshot();
+        assert_eq!(snapshot.total_tokens, 14);
+        assert_eq!(snapshot.credit, Some(2.0));
     }
 }

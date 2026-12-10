@@ -587,29 +587,48 @@ impl Context {
                 Ok(Value::Null)
             }
             "log" => {
-                let level = params.get("level").and_then(Value::as_str)
-                    .filter(|value| value.len() <= 16)
-                    .ok_or_else(|| super::error("插件日志级别无效"))?;
-                let message = params.get("message").and_then(Value::as_str)
-                    .filter(|value| !value.trim().is_empty() && value.chars().count() <= 200)
-                    .ok_or_else(|| super::error("插件日志消息无效"))?;
-                let context = params.get("context").filter(|value| value.is_object())
-                    .cloned().ok_or_else(|| super::error("插件日志上下文必须是对象"))?;
-                let context = if context.get("diagnostic").and_then(Value::as_str) == Some("codearts_stream_terminal") {
-                    let mut context = context;
-                    if let Some(error) = self.progress.failure_snapshot()
-                        .and_then(|value| value.get("lastRead").and_then(Value::as_str).map(str::to_string))
-                    {
-                        context["readError"] = json!(error);
-                    }
-                    context
-                } else { context };
+                let last_read_error = self.progress.failure_snapshot()
+                    .and_then(|value| value.get("lastRead").and_then(Value::as_str).map(str::to_string));
+                let request_id = self.conversation.as_ref().map(|call| call.request_id());
+                let (level, message, context) = diagnostic_context(&params, last_read_error, request_id)?;
                 self.shared.callbacks.log_context(level.to_string(), message.to_string(), context);
                 Ok(Value::Null)
             }
             _ => Err(proto::WireError::with_code("插件请求了未支持的主程序能力", proto::WireError::NO_METHOD)),
         }
     }
+}
+
+/// 校验一条插件诊断（级别、消息、上下文），并补上两样只有宿主才知道的事：
+/// CodeArts 终止诊断的读失败分类，以及这条诊断属于哪个请求。
+///
+/// **请求号只认宿主自己的**（来自真实的对话调用）：插件带进来的 `requestId` 一律先丢掉，
+/// 不让一条诊断被挂到别人的请求上。余额查询、登录流程这类没有对话调用，就不带请求号。
+fn diagnostic_context<'a>(
+    params: &'a Value,
+    last_read_error: Option<String>,
+    request_id: Option<&str>,
+) -> Result<(&'a str, &'a str, Value), proto::WireError> {
+    let level = params.get("level").and_then(Value::as_str)
+        .filter(|value| value.len() <= 16)
+        .ok_or_else(|| super::error("插件日志级别无效"))?;
+    let message = params.get("message").and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty() && value.chars().count() <= 200)
+        .ok_or_else(|| super::error("插件日志消息无效"))?;
+    let mut context = params.get("context").filter(|value| value.is_object())
+        .cloned().ok_or_else(|| super::error("插件日志上下文必须是对象"))?;
+    if context.get("diagnostic").and_then(Value::as_str) == Some("codearts_stream_terminal") {
+        if let Some(error) = last_read_error {
+            context["readError"] = json!(error);
+        }
+    }
+    if let Some(fields) = context.as_object_mut() {
+        fields.remove("requestId");
+        if let Some(request_id) = request_id {
+            fields.insert("requestId".into(), json!(request_id));
+        }
+    }
+    Ok((level, message, context))
 }
 
 fn account_proxy_unavailable(raw: &str) -> proto::WireError {
@@ -645,5 +664,59 @@ fn infer_upstream_protocol_from_url(raw: &str) -> Option<&'static str> {
         Some("images_edits")
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+
+    fn params(context: Value) -> Value {
+        json!({ "level": "info", "message": "诊断", "context": context })
+    }
+
+    #[test]
+    fn the_diagnostic_line_is_tagged_with_the_host_request_id() {
+        let (_, _, context) = diagnostic_context(&params(json!({"diagnostic": "trae_tool_protocol", "toolCalls": 1})), None, Some("req-1")).unwrap();
+        assert_eq!(context["requestId"], json!("req-1"), "诊断行要能对上请求记录里的那一条");
+        assert_eq!(context["toolCalls"], json!(1));
+        let (_, _, context) = diagnostic_context(&params(json!({})), None, None).unwrap();
+        assert!(context.get("requestId").is_none(), "没有对话调用就不带");
+    }
+
+    /// 请求号只认宿主的：插件带进来的一律丢掉，有对话调用时以宿主的为准。
+    #[test]
+    fn a_request_id_from_the_plugin_is_never_trusted() {
+        let forged = params(json!({"diagnostic": "trae_tool_protocol", "requestId": "someone-elses-request"}));
+        let (_, _, context) = diagnostic_context(&forged, None, None).unwrap();
+        assert!(context.get("requestId").is_none(), "没有对话调用：插件说什么都不算");
+        let (_, _, context) = diagnostic_context(&forged, None, Some("req-1")).unwrap();
+        assert_eq!(context["requestId"], json!("req-1"));
+    }
+
+    #[test]
+    fn a_codearts_terminal_diagnostic_keeps_its_read_error() {
+        let (_, _, context) = diagnostic_context(
+            &params(json!({"diagnostic": "codearts_stream_terminal", "readChunks": 3})), Some("unexpected_eof".into()), Some("req-1"),
+        ).unwrap();
+        assert_eq!(context["readError"], json!("unexpected_eof"));
+        // 别的诊断不会被安上一个读失败分类
+        let (_, _, context) = diagnostic_context(&params(json!({"diagnostic": "trae_tool_protocol"})), Some("unexpected_eof".into()), None).unwrap();
+        assert!(context.get("readError").is_none());
+    }
+
+    #[test]
+    fn invalid_log_params_are_still_rejected() {
+        for bad in [
+            json!({ "level": "info", "message": "诊断", "context": "not an object" }),
+            json!({ "level": "info", "message": "  ", "context": {} }),
+            json!({ "level": "informational-level-name", "message": "x", "context": {} }),
+            json!({ "level": "info", "message": "x".repeat(201), "context": {} }),
+        ] {
+            assert!(diagnostic_context(&bad, None, None).is_err(), "{bad}");
+        }
+        let valid = params(json!({}));
+        let (level, message, _) = diagnostic_context(&valid, None, None).unwrap();
+        assert_eq!((level, message), ("info", "诊断"));
     }
 }

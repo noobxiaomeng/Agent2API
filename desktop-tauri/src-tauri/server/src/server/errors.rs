@@ -57,6 +57,11 @@ pub struct GatewayError {
     pub(crate) login_diagnostic: Option<crate::server::core::login::LoginDiagnostic>,
     /// 选路提前失败时附带的决策快照，供转发层写入请求日志便于排障。
     pub(crate) route_snapshot: Option<Value>,
+    /// 交给客户端看的那一句（`None` = 就用 `message`）。
+    ///
+    /// 给 Trae / CodeArts 脱敏用（见 `core::upstream::client_errors`）：原文留在
+    /// `message` 里给日志和请求记录，对外只给固定话。只有 `payload()` 一类对外出口读它。
+    pub(crate) public_message: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -83,6 +88,7 @@ impl GatewayError {
             native_response: None,
             login_diagnostic: None,
             route_snapshot: None,
+            public_message: None,
         }
     }
 
@@ -101,6 +107,7 @@ impl GatewayError {
             native_response: None,
             login_diagnostic: None,
             route_snapshot: None,
+            public_message: None,
         }
     }
 
@@ -125,6 +132,11 @@ impl GatewayError {
         self.route_snapshot.as_ref()
     }
 
+    /// 交给客户端看的文案：有专门的对外文案就用它，否则就是原文。
+    pub fn public_message(&self) -> &str {
+        self.public_message.as_deref().unwrap_or(&self.message)
+    }
+
     /// 挂上可区分的拒绝原因（目前仅容量/并发拒绝等路径使用）
     pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
         self.reason = Some(reason.into());
@@ -133,6 +145,13 @@ impl GatewayError {
 
     pub fn with_optional_reason(mut self, reason: Option<String>) -> Self {
         self.reason = reason;
+        self
+    }
+
+    /// 挂上对外文案（Option 形态；None 时保持原值不变）——照着另一个错误重新拼对象时用它，
+    /// 免得新对象把对外文案丢了、客户端又看到原文。
+    pub fn with_optional_public_message(mut self, message: Option<String>) -> Self {
+        self.public_message = message;
         self
     }
 
@@ -201,7 +220,7 @@ impl GatewayError {
     /// `reset_at` / `reset_at_text` 只在成功解析出恢复时间时出现（Node 版同理）。
     pub fn payload(&self) -> Value {
         let mut error = Map::new();
-        error.insert("message".to_string(), Value::String(self.message.clone()));
+        error.insert("message".to_string(), Value::String(self.public_message().to_string()));
         error.insert("type".to_string(), Value::String(self.error_type().to_string()));
         if let Some(code) = &self.code {
             error.insert("code".to_string(), Value::String(code.clone()));
@@ -788,5 +807,34 @@ mod quota_reset_text_tests {
         ] {
             assert_eq!(0, parse_quota_reset_at_at(text, now), "不该认得：{text}");
         }
+    }
+}
+
+#[cfg(test)]
+mod public_message_tests {
+    use super::*;
+
+    /// 给 Trae / CodeArts 脱敏：对外文案只替换 `message` 这一句。
+    #[test]
+    fn a_public_message_replaces_only_the_client_facing_text() {
+        let raw = "CodeArts 请求或响应读取失败；没有在本次调用内切换账号、回退直连或重发请求";
+        let mut error = GatewayError::with_status(502, raw)
+            .with_code("codearts_transport")
+            .upstream_code(81011);
+        error.public_message = Some("上游服务暂时不可用，请稍后重试".into());
+        let body = error.payload();
+        assert_eq!(body["error"]["message"], json!("上游服务暂时不可用，请稍后重试"));
+        assert_eq!(body["error"]["code"], json!("codearts_transport"), "机器码是给下游判断用的，不动");
+        assert_eq!(body["error"]["upstream_code"], json!(81011));
+        assert_eq!(body["error"]["type"], json!("proxy_error"));
+        assert_eq!(error.message, raw, "原文还在：日志与请求记录要用");
+        assert_eq!(error.payload_response().status(), StatusCode::BAD_GATEWAY, "状态码不变");
+    }
+
+    #[test]
+    fn without_a_public_message_the_text_is_unchanged() {
+        let error = GatewayError::with_status(404, "模型不存在").with_code("model_not_found");
+        assert_eq!(error.public_message(), "模型不存在");
+        assert_eq!(error.payload()["error"]["message"], json!("模型不存在"));
     }
 }

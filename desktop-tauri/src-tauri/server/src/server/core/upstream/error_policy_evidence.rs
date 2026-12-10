@@ -240,7 +240,7 @@ pub(in crate::server::core::upstream) fn gateway_class(error: &GatewayError) -> 
     })
 }
 
-pub(super) fn hard_stop(status: u16, code: &str, codes: &[String]) -> bool {
+pub(in crate::server::core::upstream) fn hard_stop(status: u16, code: &str, codes: &[String]) -> bool {
     let matches_stop_code = |item: &str| {
         item.ends_with("cleanup_unconfirmed")
             || item.starts_with("claude_session_")

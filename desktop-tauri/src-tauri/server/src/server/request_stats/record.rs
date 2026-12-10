@@ -436,6 +436,9 @@ pub struct RetryEvent {
     /// 退避时长（毫秒）
     #[serde(rename = "delayMs", default)]
     pub delay_ms: u64,
+    /// 触发这次重试的失败原文摘要（与采集侧同形各自定义）；没有就没有这一项
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// `attempts` 的 serde 默认值（载入缺该字段的旧行时按 1 次算）
@@ -796,6 +799,8 @@ impl NewRequestEntry {
                             reason: retry.reason.trim().to_string(),
                             status: retry.status,
                             delay_ms: retry.delay_ms,
+                            // 失败原文同样去首尾、空白收敛成 None
+                            error: retry.error.filter(|text| !text.trim().is_empty()).map(|text| text.trim().to_string()),
                         })
                         .collect(),
                     // notice 空串收敛成 None，理由同 error
