@@ -63,6 +63,10 @@ fn retry_errors_survive_storage_normalization() {
         error_policy: None,
         parallel_batch: None,
         parallel_outcome: None,
+        // 上游 v3.6.7–v3.6.10 新增的出口代理留痕；本用例只看重试记录归一化，与代理无关。
+        proxy_mode: None,
+        proxy_label: None,
+        proxy_addr: None,
     }];
     let normalized = entry.normalize();
     let retries = &normalized.attempt_details[0].retries;
