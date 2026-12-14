@@ -95,7 +95,7 @@ pub(super) struct Original<'a> {
     pub allowed_providers: &'a Option<crate::server::core::key_scope::KeyScope>,
     /// 调用方是否钉死了账号（模型测试）：钉死的请求问的是「这个账号行不行」，不换号。
     pub pinned: bool,
-    pub proxy_override: Option<Option<crate::server::core::proxies::ResolvedProxy>>,
+    pub proxy_override: Option<super::ProxyOverride>,
 }
 
 /// 运行路径上的开关：读一次配置；并发闸与结果保障共用同一把，两家合计不超过 `maxConcurrent`。
@@ -218,7 +218,7 @@ pub(super) struct Stash {
     pub client_headers: axum::http::HeaderMap,
     pub telemetry: Arc<RequestTelemetry>,
     pub allowed_providers: Option<crate::server::core::key_scope::KeyScope>,
-    pub proxy_override: Option<Option<crate::server::core::proxies::ResolvedProxy>>,
+    pub proxy_override: Option<super::ProxyOverride>,
 }
 
 /// 一条开启中的补救分支。流内部没法用泛型 future，统一装箱。
